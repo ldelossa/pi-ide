@@ -3,9 +3,8 @@
 Connects a Pi coding-agent session to a running editor over a local
 WebSocket MCP server. Provides ambient editor context (current file,
 cursor, selection), routes `write`/`edit` tool calls through the editor
-as interactive diffs, and serves inline code completions (often called
-"suggestions") to editors that request them. The wireformat is compatible
-with Claude Code's editor integration.
+as interactive diffs. The wireformat is compatible with Claude Code's editor
+integration.
 
 ## Install
 
@@ -208,111 +207,13 @@ enter, and text change. Debounce locally (~100ms recommended).
 Lines and characters are zero-based. The extension renders line numbers as
 1-based.
 
-## Editor-initiated requests
-
-The editor may send JSON-RPC requests to the extension over the same
-WebSocket. The extension processes them and returns responses.
-
-### Request: `getSuggestions`
-
-Returns inline code completions for the editor to render as ghost text or
-equivalent. The extension calls the configured model (current session
-model by default; see model precedence below), parses up to 3
-`<SUGGESTION>...</SUGGESTION>` blocks from the response, and returns them.
-
-Input:
-
-| field             | type   | description                                  |
-| ----------------- | ------ | -------------------------------------------- |
-| `filePath`        | string | optional. absolute path of the cursor file   |
-| `language`        | string | optional. filetype or language id            |
-| `outline`         | string | optional. structural sketch of the file      |
-| `enclosingScope`  | string | optional. surrounding function or class      |
-| `cursorBefore`    | string | text before cursor (typically ~20 lines)     |
-| `cursorAfter`     | string | text after cursor (typically ~10 lines)      |
-| `suggestionCount` | int    | optional. cap on returned alternatives. Max 3. |
-| `cursorInComment` | bool   | optional. cursor is inside a comment           |
-| `model`           | string | optional. preferred model "provider/id". CLI flag wins if set. |
-
-`outline` is an optional compact declaration summary produced with the
-editor's native source-analysis tool — treesitter declarations (Neovim),
-document symbols from LSP (VS Code), PSI symbols (JetBrains), or omitted
-entirely. Local `cursorBefore` and `cursorAfter` context remains the most
-important input; a large raw syntax tree is usually slower and less useful.
-
-Response:
-
-```
-{ "suggestions": ["<text>", ...] }
-```
-
-Empty `suggestions` is valid and means the model declined to complete. Each
-returned string is inserted at the cursor exactly as provided after model
-newlines are canonicalized to LF; leading spaces and newlines are meaningful
-and must not be trimmed by the editor. A multi-line candidate is discarded
-when non-whitespace text remains on the cursor line because the reference
-editor cannot preview that suffix relocation exactly.
-
-Cancellation: editor sends `request_cancelled` notification with
-`{ "id": <request id> }`. The extension aborts the in-flight model call.
-
-Model precedence: the CLI flag (`--pi-ide-suggestion-model <provider>/<id>`)
-wins. Otherwise the editor-provided `model` field is used. If neither is
-set, the current session's model is used.
-
-To find valid `provider/id` strings, run `pi --list-models` and join the
-`provider` and `model` columns with a `/` (e.g., `openai/gpt-4o`).
-
-For suggestions, prefer low-latency models. Large reasoning models often
-feel too slow for inline completion; smaller coding-capable models such as
-`openai-codex/gpt-5.4-mini` or `deepseek/deepseek-v4-flash` usually provide
-a better interactive experience.
-
-For prompt evaluation, `--pi-ide-suggestion-debug-log <path>` appends the
-request context, rendered prompt, raw model output, parsed/returned candidates,
-latency, stop reason, and usage for each successful request. The log contains
-source code and should be stored and shared accordingly.
-
-### Request: `listSuggestionModels`
-
-Returns models available to the current pi session for runtime suggestion
-model selection in editors. The extension is the source of truth for model
-discovery; editors should not read pi config files directly.
-
-Input: none.
-
-Response:
-
-```
-{
-  "cliOverride": "<provider/id>",       // optional. --pi-ide-suggestion-model is active
-  "currentModel": "<provider/id>",      // optional. current pi session model
-  "models": [
-    { "provider": "openai", "id": "gpt-4o", "name": "GPT-4o", "model": "openai/gpt-4o" }
-  ]
-}
-```
-
-If `cliOverride` is present, editor-provided model selections are still
-accepted by the editor but will not affect suggestions because the CLI flag
-has higher precedence.
-
 ## Reference editor implementation
 
-Neovim: `pi-ide.nvim`. Implements both the editor-side contract (diffs,
-diagnostics, selection notifications) and the `getSuggestions` client.
-Suggestions work without treesitter; when available, the Neovim reference
-client uses standardized treesitter `locals` query captures plus a compact
-generic top-level fallback. Language-specific declaration knowledge remains in
-the installed treesitter queries rather than the editor client.
+Neovim: `pi-ide.nvim`. Implements the editor-side contract, including diffs,
+diagnostics, and selection notifications.
 
 ## Development
 
 ```bash
-npm test
 npm run check
 ```
-
-The suggestion tests cover the exact insertion contract, whitespace,
-comment continuations, response parsing, candidate deduplication, and prompt
-shape.

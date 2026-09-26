@@ -84,26 +84,14 @@ export function matchesCwd(lockfile: Lockfile, cwd: string): boolean {
 }
 
 export type NotificationHandler = (method: string, params: unknown) => void;
-export type RequestHandler = (params: unknown, signal: AbortSignal) => Promise<unknown>;
 
 export class IdeClient {
 	private ws: WebSocket | null = null;
 	private closed = false;
 	public readonly lockfile: Lockfile;
 	private pending = new Map<string, Pending>();
-	private requestHandlers = new Map<string, RequestHandler>();
-	private inboundAborts = new Map<string, AbortController>();
-	// Ids that were cancelled before their handler started. Pruned on dispatch.
-	// Capped so a server that emits stray cancels can't grow this without bound;
-	// oldest entries are evicted first.
-	private earlyCancels = new Set<string>();
-	private static EARLY_CANCEL_CAP = 50;
 	public onNotification: NotificationHandler = () => {};
 	public onClose: () => void = () => {};
-
-	onRequest(method: string, handler: RequestHandler): void {
-		this.requestHandlers.set(method, handler);
-	}
 
 	constructor(lockfile: Lockfile) {
 		this.lockfile = lockfile;
@@ -191,64 +179,18 @@ export class IdeClient {
 			else pending.resolve(msg.result);
 			return;
 		}
-		// Inbound request from server: has both id and method.
+		// Inbound requests from the server. The editor no longer initiates any,
+		// so answer method-not-found rather than leaving the peer waiting.
 		if (msg.id !== undefined && typeof msg.method === "string") {
-			void this.handleInboundRequest(msg.id, msg.method, msg.params);
+			this.sendRaw({
+				jsonrpc: "2.0",
+				id: msg.id,
+				error: { code: -32601, message: `Method not found: ${msg.method}` },
+			});
 			return;
 		}
 		if (typeof msg.method === "string") {
-			if (msg.method === "request_cancelled") {
-				const params = msg.params as { id?: string | number } | undefined;
-				const id = params?.id;
-				if (id !== undefined) {
-					const key = String(id);
-					const ac = this.inboundAborts.get(key);
-					if (ac) {
-						ac.abort();
-					} else {
-						if (this.earlyCancels.size >= IdeClient.EARLY_CANCEL_CAP) {
-							const oldest = this.earlyCancels.values().next().value;
-							if (oldest !== undefined) this.earlyCancels.delete(oldest);
-						}
-						this.earlyCancels.add(key);
-					}
-				}
-				return;
-			}
 			this.onNotification(msg.method, msg.params);
-		}
-	}
-
-	private async handleInboundRequest(id: string | number, method: string, params: unknown): Promise<void> {
-		const key = String(id);
-		const handler = this.requestHandlers.get(method);
-		if (!handler) {
-			this.sendRaw({
-				jsonrpc: "2.0",
-				id,
-				error: { code: -32601, message: `Method not found: ${method}` },
-			});
-			return;
-		}
-		if (this.earlyCancels.delete(key)) {
-			this.sendRaw({
-				jsonrpc: "2.0",
-				id,
-				error: { code: -32800, message: "Request cancelled" },
-			});
-			return;
-		}
-		const ac = new AbortController();
-		this.inboundAborts.set(key, ac);
-		try {
-			const result = await handler(params, ac.signal);
-			this.sendRaw({ jsonrpc: "2.0", id, result });
-		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			const code = ac.signal.aborted ? -32800 : -32603;
-			this.sendRaw({ jsonrpc: "2.0", id, error: { code, message } });
-		} finally {
-			this.inboundAborts.delete(key);
 		}
 	}
 
@@ -263,8 +205,6 @@ export class IdeClient {
 		const err = new Error("IDE connection closed");
 		for (const pending of this.pending.values()) pending.reject(err);
 		this.pending.clear();
-		for (const ac of this.inboundAborts.values()) ac.abort();
-		this.inboundAborts.clear();
 		this.ws = null;
 		this.onClose();
 	}

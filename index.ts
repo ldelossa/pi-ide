@@ -1,6 +1,5 @@
-import { appendFile, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { basename, resolve as resolvePath } from "node:path";
-import { completeSimple } from "@earendil-works/pi-ai";
 import {
 	isToolCallEventType,
 	SettingsManager,
@@ -9,24 +8,12 @@ import {
 	type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import { IdeClient, isPidAlive, isPortListening, listLockfiles, type Lockfile, matchesCwd } from "./client.ts";
-import {
-	SUGGESTION_SYSTEM_PROMPT,
-	buildSuggestionPrompt,
-	parseSuggestionBlocks,
-	prepareSuggestionCandidates,
-	type SuggestionParams,
-} from "./suggestion.ts";
-
-const SUGGESTION_FLAG = "pi-ide-suggestion-model";
-const SUGGESTION_DEBUG_LOG_FLAG = "pi-ide-suggestion-debug-log";
 
 type Selection = { startLine: number; endLine: number; text: string };
 type EditorState = { filePath: string | null; cursorLine: number | null; selection: Selection | null };
 
 const MAX_SELECTION_LINES = 100;
 const WIDGET_KEY = "pi-ide";
-const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SPINNER_INTERVAL_MS = 80;
 
 // --- Autoconnect config & state ---
 const PI_IDE_SETTINGS_KEY = "pi-ide";
@@ -85,10 +72,6 @@ function sameLockfile(a: Lockfile, b: Lockfile): boolean {
 let client: IdeClient | null = null;
 let state: EditorState = { filePath: null, cursorLine: null, selection: null };
 let ui: ExtensionUIContext | null = null;
-let sessionCtx: ExtensionContext | null = null;
-let inFlightSuggestions = 0;
-let spinnerTimer: ReturnType<typeof setInterval> | null = null;
-let spinnerFrame = 0;
 
 function disconnectFromIde(): void {
 	if (!client) return;
@@ -97,29 +80,11 @@ function disconnectFromIde(): void {
 	client = null;
 	old.close();
 	resetState();
-	inFlightSuggestions = 0;
-	stopSpinner();
 	renderWidget();
 }
 
 function resetState(): void {
 	state = { filePath: null, cursorLine: null, selection: null };
-}
-
-function startSpinner(): void {
-	if (spinnerTimer) return;
-	spinnerTimer = setInterval(() => {
-		spinnerFrame = (spinnerFrame + 1) % SPINNER.length;
-		renderWidget();
-	}, SPINNER_INTERVAL_MS);
-}
-
-function stopSpinner(): void {
-	if (spinnerTimer) {
-		clearInterval(spinnerTimer);
-		spinnerTimer = null;
-	}
-	spinnerFrame = 0;
 }
 
 function renderWidget(): void {
@@ -136,9 +101,6 @@ function renderWidget(): void {
 		body = `${ideName} · In ${basename(state.filePath)}`;
 	} else {
 		body = ideName;
-	}
-	if (inFlightSuggestions > 0) {
-		body += ` · Suggesting ${SPINNER[spinnerFrame]}`;
 	}
 	ui.setWidget(WIDGET_KEY, [body]);
 }
@@ -238,106 +200,6 @@ function applyEdits(original: string, edits: { oldText: string; newText: string 
 	return result;
 }
 
-async function logSuggestionDebug(
-	pi: ExtensionAPI,
-	entry: {
-		model: string;
-		params: SuggestionParams;
-		userText: string;
-		durationMs: number;
-		stopReason: string;
-		usage?: unknown;
-		rawText: string;
-		parsedBlocks: string[];
-		returnedSuggestions: string[];
-	},
-): Promise<void> {
-	const flagValue = pi.getFlag(SUGGESTION_DEBUG_LOG_FLAG);
-	if (typeof flagValue !== "string" || !flagValue.trim()) return;
-	try {
-		await appendFile(
-			flagValue.trim(),
-			`${JSON.stringify({ timestamp: new Date().toISOString(), ...entry }, null, 2)}\n---\n`,
-			"utf8",
-		);
-	} catch {
-		// Debug logging must never break suggestions.
-	}
-}
-
-function resolveSuggestionModel(pi: ExtensionAPI, ctx: ExtensionContext, editorPref: string | undefined) {
-	// Precedence: CLI flag (operator override) > editor-provided preference >
-	// current session model.
-	const flagValue = pi.getFlag(SUGGESTION_FLAG);
-	const pick = (typeof flagValue === "string" && flagValue) ? flagValue : (editorPref || "");
-	if (pick) {
-		const slash = pick.indexOf("/");
-		if (slash === -1) {
-			throw new Error(`suggestion model expects provider/id, got "${pick}"`);
-		}
-		const provider = pick.slice(0, slash);
-		const id = pick.slice(slash + 1);
-		const m = ctx.modelRegistry.find(provider, id);
-		if (!m) throw new Error(`model not found: ${pick}`);
-		return m;
-	}
-	if (!ctx.model) throw new Error("no current model, no editor-provided model, and --pi-ide-suggestion-model not set");
-	return ctx.model;
-}
-
-async function generateSuggestions(pi: ExtensionAPI, params: SuggestionParams, signal: AbortSignal): Promise<string[]> {
-	if (!sessionCtx) throw new Error("session not yet started");
-	const ctx = sessionCtx;
-	const model = resolveSuggestionModel(pi, ctx, params.model);
-	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-	if (!auth.ok) throw new Error(`auth failed: ${auth.error}`);
-	if (!auth.apiKey) throw new Error(`no API key for ${model.provider}`);
-
-	const userText = buildSuggestionPrompt(params);
-	const startedAt = Date.now();
-	const response = await completeSimple(
-		model,
-		{
-			systemPrompt: SUGGESTION_SYSTEM_PROMPT,
-			messages: [
-				{
-					role: "user",
-					content: [{ type: "text", text: userText }],
-					timestamp: Date.now(),
-				},
-			],
-		},
-		{
-			apiKey: auth.apiKey,
-			headers: auth.headers,
-			maxTokens: 1024,
-			signal,
-			cacheRetention: "short",
-		},
-	);
-	if (response.stopReason === "error" || response.stopReason === "aborted") {
-		throw new Error(response.errorMessage ?? `suggestion model stopped with ${response.stopReason}`);
-	}
-	const text = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map((c) => c.text)
-		.join("");
-	const blocks = parseSuggestionBlocks(text);
-	const returnedSuggestions = prepareSuggestionCandidates(blocks, params);
-	await logSuggestionDebug(pi, {
-		model: `${model.provider}/${model.id}`,
-		params,
-		userText,
-		durationMs: Date.now() - startedAt,
-		stopReason: response.stopReason,
-		usage: response.usage,
-		rawText: text,
-		parsedBlocks: blocks,
-		returnedSuggestions,
-	});
-	return returnedSuggestions;
-}
-
 type PickResult =
 	| { kind: "selected"; lockfile: Lockfile }
 	| { kind: "none" }
@@ -380,44 +242,14 @@ async function findCandidateLockfiles(cwd: string): Promise<Lockfile[]> {
 /**
  * Create an IdeClient, wire up handlers, and connect.
  */
-async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext, pi: ExtensionAPI): Promise<IdeClient | null> {
+async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext): Promise<IdeClient | null> {
 	const next = new IdeClient(lockfile);
 	ui = ctx.ui;
 	next.onNotification = onNotification;
-	next.onRequest("getSuggestions", async (params, signal) => {
-		inFlightSuggestions++;
-		if (inFlightSuggestions === 1) startSpinner();
-		renderWidget();
-		try {
-			const suggestions = await generateSuggestions(pi, (params ?? {}) as SuggestionParams, signal);
-			return { suggestions };
-		} finally {
-			inFlightSuggestions--;
-			if (inFlightSuggestions === 0) stopSpinner();
-			renderWidget();
-		}
-	});
-	next.onRequest("listSuggestionModels", async () => {
-		if (!sessionCtx) throw new Error("session not yet started");
-		const flagValue = pi.getFlag(SUGGESTION_FLAG);
-		const cliOverride = (typeof flagValue === "string" && flagValue) ? flagValue : undefined;
-		return {
-			cliOverride,
-			currentModel: sessionCtx.model ? `${sessionCtx.model.provider}/${sessionCtx.model.id}` : undefined,
-			models: sessionCtx.modelRegistry.getAvailable().map((model) => ({
-				provider: model.provider,
-				id: model.id,
-				name: model.name,
-				model: `${model.provider}/${model.id}`,
-			})),
-		};
-	});
 	next.onClose = () => {
 		if (client === next) {
 			client = null;
 			resetState();
-			inFlightSuggestions = 0;
-			stopSpinner();
 			renderWidget();
 			ui?.notify("IDE disconnected", "warning");
 		}
@@ -444,7 +276,7 @@ async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext, pi: 
  * When `preferSticky` is false (cold startup), connects only when exactly one
  * valid IDE candidate exists for the cwd.
  */
-async function autoConnect(ctx: ExtensionContext, pi: ExtensionAPI, options: { preferSticky: boolean }): Promise<void> {
+async function autoConnect(ctx: ExtensionContext, options: { preferSticky: boolean }): Promise<void> {
 	if (client?.isConnected()) return;
 	if (!isAutoconnectEnabled(ctx.cwd)) return;
 
@@ -455,7 +287,7 @@ async function autoConnect(ctx: ExtensionContext, pi: ExtensionAPI, options: { p
 		if (sticky) {
 			const candidate = candidates.find((c) => sameLockfile(c, sticky));
 			if (candidate) {
-				const connected = await connectToLockfile(candidate, ctx, pi);
+				const connected = await connectToLockfile(candidate, ctx);
 				if (connected) {
 					ctx.ui.notify(`Reconnected to ${candidate.ideName}`, "info");
 					return;
@@ -473,29 +305,19 @@ async function autoConnect(ctx: ExtensionContext, pi: ExtensionAPI, options: { p
 
 	if (candidates.length !== 1) return;
 	const lockfile = candidates[0];
-	const connected = await connectToLockfile(lockfile, ctx, pi);
+	const connected = await connectToLockfile(lockfile, ctx);
 	if (connected) {
 		ctx.ui.notify(`Auto-connected to ${lockfile.ideName}`, "info");
 	}
 }
 
 export default function (pi: ExtensionAPI) {
-	pi.registerFlag(SUGGESTION_FLAG, {
-		type: "string",
-		description: "Model to use for inline suggestions (format: provider/id). Falls back to current session model.",
-	});
-	pi.registerFlag(SUGGESTION_DEBUG_LOG_FLAG, {
-		type: "string",
-		description: "Path to append raw inline suggestion debug logs.",
-	});
-
 	pi.on("session_start", async (event, ctx) => {
-		sessionCtx = ctx;
 		if (event.reason === "startup") {
-			await autoConnect(ctx, pi, { preferSticky: false });
+			await autoConnect(ctx, { preferSticky: false });
 		}
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "reload") {
-			await autoConnect(ctx, pi, { preferSticky: true });
+			await autoConnect(ctx, { preferSticky: true });
 		}
 	});
 
@@ -530,7 +352,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			await connectToLockfile(pick.lockfile, ctx, pi);
+			await connectToLockfile(pick.lockfile, ctx);
 		},
 	});
 
@@ -621,8 +443,6 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		client?.close();
-		inFlightSuggestions = 0;
-		stopSpinner();
 		renderWidget();
 		client = null;
 		resetState();

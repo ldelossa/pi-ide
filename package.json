@@ -1,12 +1,11 @@
 {
 	"name": "@ldelossa/pi-ide",
-	"version": "0.2.5",
+	"version": "0.2.6",
 	"description": "Pi extension that connects to a running editor (Neovim today, more later) over a local WebSocket. Adds ambient editor context to the agent and routes write/edit tool calls through interactive diffs in the editor.",
 	"keywords": ["pi-package", "pi", "ide", "neovim"],
 	"files": [
 		"client.ts",
 		"index.ts",
-		"suggestion.ts",
 		"LICENSE",
 		"README.md"
 	],
@@ -23,14 +22,12 @@
 		"extensions": ["./index.ts"]
 	},
 	"scripts": {
-		"check": "tsc --noEmit",
-		"test": "node --test test/*.test.ts"
+		"check": "tsc --noEmit"
 	},
 	"dependencies": {
 		"ws": "8.21.0"
 	},
 	"peerDependencies": {
-		"@earendil-works/pi-ai": "*",
 		"@earendil-works/pi-coding-agent": "*"
 	},
 	"devDependencies": {
