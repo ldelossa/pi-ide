@@ -179,24 +179,11 @@ export class IdeClient {
 			else pending.resolve(msg.result);
 			return;
 		}
-		// Inbound requests from the server. The editor no longer initiates any,
-		// so answer method-not-found rather than leaving the peer waiting.
-		if (msg.id !== undefined && typeof msg.method === "string") {
-			this.sendRaw({
-				jsonrpc: "2.0",
-				id: msg.id,
-				error: { code: -32601, message: `Method not found: ${msg.method}` },
-			});
-			return;
-		}
+		// Anything else is a notification. The editor sends selection_changed;
+		// unknown methods are ignored.
 		if (typeof msg.method === "string") {
 			this.onNotification(msg.method, msg.params);
 		}
-	}
-
-	private sendRaw(message: unknown): void {
-		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-		this.ws.send(JSON.stringify(message));
 	}
 
 	private handleClose(): void {
