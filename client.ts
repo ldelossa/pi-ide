@@ -89,6 +89,8 @@ export class IdeClient {
 	private ws: WebSocket | null = null;
 	private closed = false;
 	public readonly lockfile: Lockfile;
+	public supportsReviews = false;
+	public supportsDrafts = false;
 	private pending = new Map<string, Pending>();
 	public onNotification: NotificationHandler = () => {};
 	public onClose: () => void = () => {};
@@ -114,7 +116,12 @@ export class IdeClient {
 				protocolVersion: PROTOCOL_VERSION,
 				capabilities: {},
 				clientInfo: { name: "pi-ide", version: "0.1.0" },
-			});
+			}, 3000);
+			const result = await this.request("tools/list", undefined, 1500).catch(() => null) as
+				| { tools?: { name: string }[] } | null;
+			const names = new Set(Array.isArray(result?.tools) ? result.tools.map((tool) => tool?.name) : []);
+			this.supportsReviews = names.has("openReview") && names.has("updateDiff");
+			this.supportsDrafts = this.supportsReviews && names.has("getReviewDraft");
 		} catch (err) {
 			this.ws = null;
 			try {
@@ -136,25 +143,32 @@ export class IdeClient {
 		this.handleClose();
 	}
 
-	request(method: string, params?: unknown): Promise<unknown> {
+	request(method: string, params?: unknown, timeoutMs?: number): Promise<unknown> {
 		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
 			return Promise.reject(new Error("IDE not connected"));
 		}
 		const id = randomUUID();
 		const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
 		return new Promise((resolve, reject) => {
-			this.pending.set(id, { resolve, reject });
+			const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+				this.pending.delete(id);
+				reject(new Error(`IDE request timed out: ${method}`));
+			}, timeoutMs);
+			this.pending.set(id, {
+				resolve: (value) => { clearTimeout(timer); resolve(value); },
+				reject: (error) => { clearTimeout(timer); reject(error); },
+			});
 			this.ws!.send(payload, (err) => {
-				if (err) {
-					this.pending.delete(id);
-					reject(err);
-				}
+				if (!err) return;
+				const pending = this.pending.get(id);
+				this.pending.delete(id);
+				pending?.reject(err);
 			});
 		});
 	}
 
-	callTool(name: string, args: Record<string, unknown>): Promise<McpResult> {
-		return this.request("tools/call", { name, arguments: args }) as Promise<McpResult>;
+	callTool(name: string, args: Record<string, unknown>, timeoutMs?: number): Promise<McpResult> {
+		return this.request("tools/call", { name, arguments: args }, timeoutMs) as Promise<McpResult>;
 	}
 
 	private handleMessage(text: string): void {
@@ -179,9 +193,8 @@ export class IdeClient {
 			else pending.resolve(msg.result);
 			return;
 		}
-		// Anything else is a notification. The editor sends selection_changed;
-		// unknown methods are ignored.
-		if (typeof msg.method === "string") {
+		// Notifications have no ID. The editor does not initiate requests.
+		if (msg.id === undefined && typeof msg.method === "string") {
 			this.onNotification(msg.method, msg.params);
 		}
 	}
