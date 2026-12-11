@@ -54,8 +54,14 @@ Approval to replace applies only to the version that prompted the question.
 
 In Neovim, `:w` in the proposal pane accepts the current contents and closing the diff rejects them.
 Nothing is written until acceptance, and Pi refuses to overwrite a file that changed on disk after the review opened.
+
+If Neovim says the original buffer has unsaved changes, the review stays open.
+If you discard those buffer changes and the file on disk is unchanged, you can accept the same review again.
+If you save changes to the original and then accept the review, Pi leaves the saved file alone and retains the accepted draft in the current session.
+Ask Pi to retry against the current file; it can recover the accepted text with `read_ide_draft` and stage a new diff for approval.
+
 After discarding, an optional prompt invites feedback without starting a new model turn.
-Saving, discarding, or disconnecting ends the review; late revisions cannot reopen it.
+Accepting, discarding, or disconnecting ends the review; late revisions cannot reopen it.
 
 Staged editors without `getReviewDraft` only show Pi's cached proposal, and cannot confirm an overwrite of manual edits.
 Older editors using `openDiff` still allow conversation, but cannot revise an existing tab in place.

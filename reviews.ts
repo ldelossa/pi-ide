@@ -27,6 +27,13 @@ type Review = {
 const IDE_TIMEOUT_MS = 3000;
 const MAX_PREVIEW_CHARS = 3500;
 const MAX_CONTEXT_CHARS = 16000;
+const MAX_RECOVERY_DRAFTS = 8;
+const REVIEW_ENDED = "The IDE review ended while this request was active. Do not reopen it or try another write until the user follows up";
+const STALE_BASE = "the original file changed on disk after the review opened";
+
+type WriteBlock = { reason: string };
+
+class StaleReviewBaseError extends Error {}
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -54,7 +61,8 @@ function expectMarker(result: McpResult, marker: string): void {
 export class Reviews {
 	private byPath = new Map<string, Review>();
 	private byId = new Map<string, Review>();
-	private blockedPaths = new Map<string, string>();
+	private blockedPaths = new Map<string, WriteBlock>();
+	private recoveryDrafts = new Map<string, string>();
 	private discards: string[] = [];
 	private userTimestamp?: number;
 
@@ -85,20 +93,27 @@ export class Reviews {
 		return this.byPath.get(path);
 	}
 
+	hasReadableDraft(path: string): boolean {
+		return this.byPath.has(path) || this.recoveryDrafts.has(path);
+	}
+
 	assertWritable(path: string): void {
-		const reason = this.blockedPaths.get(path);
-		if (reason) throw new Error(reason);
+		const block = this.blockedPaths.get(path);
+		if (block) throw new Error(block.reason);
 	}
 
 	resetConversation(): void {
 		this.blockedPaths.clear();
+		this.recoveryDrafts = new Map();
 		this.discards = [];
 		this.userTimestamp = undefined;
 	}
 
-	private end(review: Review): void {
-		this.blockedPaths.set(review.path, "The IDE review ended while this request was active. Do not reopen it or try another write until the user follows up.");
+	private end(review: Review, reason = REVIEW_ENDED): WriteBlock {
+		const block = { reason };
+		this.blockedPaths.set(review.path, block);
 		review.ended.abort();
+		return block;
 	}
 
 	private ensureActive(review: Review): void {
@@ -121,8 +136,10 @@ export class Reviews {
 
 	async readDraft(path: string): Promise<string> {
 		const review = this.byPath.get(path);
-		if (!review) throw new Error(`No pending IDE draft for ${path}; use read for the file on disk.`);
-		return (await this.fetchDraft(review)).text;
+		if (review) return (await this.fetchDraft(review)).text;
+		const recovered = this.recoveryDrafts.get(path);
+		if (recovered !== undefined) return recovered;
+		throw new Error(`No pending or recovered IDE draft for ${path}; use read for the file on disk.`);
 	}
 
 	async context(userTimestamp: number | undefined): Promise<string | null> {
@@ -130,7 +147,7 @@ export class Reviews {
 			this.blockedPaths.clear();
 			this.userTimestamp = userTimestamp;
 		}
-		if (this.byId.size === 0 && this.discards.length === 0) return null;
+		if (this.byId.size === 0 && this.discards.length === 0 && this.recoveryDrafts.size === 0) return null;
 		const open = [...this.byId.values()];
 		const freshness = new Set<string>();
 		await Promise.all(open.map(async (review) => {
@@ -145,6 +162,15 @@ export class Reviews {
 		const intro = "<ide_reviews>\nPending proposals are not on disk. Use edit to revise the visible draft, or read_ide_draft for exact current text. The editor checks for newer edits when applying a revision. Do not bypass review with shell writes or reopen a discarded review unless the user asks.\n";
 		let context = intro;
 		if (this.discards.length) context += `Recently discarded (nothing saved): ${JSON.stringify(this.discards).replaceAll("<", "\\u003c")}\n`;
+		const recoverable = [...this.recoveryDrafts.keys()].reverse().filter((path) => !this.byPath.has(path));
+		if (recoverable.length) {
+			context += "Recovered IDE drafts were not saved because the original changed on disk. Use read_ide_draft for the recovered proposal and read for the current file. If the user follows up asking to retry, reconcile the two and stage a new review. Do not retry on your own.\n";
+			for (const path of recoverable) {
+				const entry = `${JSON.stringify({ path, status: "save conflict; draft retained" }).replaceAll("<", "\\u003c")}\n`;
+				if (context.length + entry.length > MAX_CONTEXT_CHARS) break;
+				context += entry;
+			}
+		}
 		for (const review of this.byId.values()) {
 			const preview = review.proposal.slice(0, MAX_PREVIEW_CHARS);
 			const entry = `${JSON.stringify({
@@ -201,7 +227,7 @@ export class Reviews {
 				throw new Error("User chose to revise the latest draft instead. Read it and adapt the requested change without replacing their edits.");
 			}
 			const reason = "User kept their draft unchanged. Do not retry this revision unless they ask again.";
-			this.blockedPaths.set(path, reason);
+			this.blockedPaths.set(path, { reason });
 			throw new Error(reason);
 		}
 	}
@@ -265,8 +291,9 @@ export class Reviews {
 	private resolve(client: IdeClient, id: string, status: unknown, acceptedText: unknown): void {
 		const review = this.byId.get(id);
 		if (!review || review.client !== client || review.resolving) return;
-		this.end(review);
 		if (status !== "FILE_SAVED" || typeof acceptedText !== "string") {
+			this.end(review);
+			if (status === "DIFF_REJECTED") this.recoveryDrafts.delete(review.path);
 			this.forget(review);
 			if (status === "DIFF_REJECTED") {
 				this.discards = [review.path, ...this.discards.filter((path) => path !== review.path)].slice(0, 8);
@@ -277,15 +304,17 @@ export class Reviews {
 			return;
 		}
 		review.resolving = true;
-		void this.commit(review, acceptedText);
+		const block = this.end(review, "The IDE accepted the review. Do not start another write for this file until the user follows up");
+		void this.commit(review, acceptedText, block);
 	}
 
-	private async commit(review: Review, text: string): Promise<void> {
+	private async commit(review: Review, text: string, block: WriteBlock): Promise<void> {
 		const { path, base, ui } = review;
+		const recoveryDrafts = this.recoveryDrafts;
 		try {
 			await withFileMutationQueue(path, async () => {
 				if (text.includes("\0")) throw new Error("Accepted text contains NUL bytes");
-				const stale = () => new Error("the file changed on disk after review opened; re-read it and propose a new diff");
+				const stale = () => new StaleReviewBaseError(STALE_BASE);
 				if (base === null) {
 					await mkdir(dirname(path), { recursive: true });
 					await writeFile(path, text, { encoding: "utf8", flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
@@ -309,9 +338,23 @@ export class Reviews {
 					await file.close();
 				}
 			});
+			recoveryDrafts.delete(path);
 			ui.notify(`Saved IDE review: ${path}`, "info");
 		} catch (error) {
-			ui.notify(`Could not save IDE review for ${path}: ${errorMessage(error)}`, "error");
+			if (error instanceof StaleReviewBaseError) {
+				// Keep the approved text (including any editor edits), not the cached proposal.
+				recoveryDrafts.delete(path);
+				recoveryDrafts.set(path, text);
+				if (recoveryDrafts.size > MAX_RECOVERY_DRAFTS) {
+					const oldest = recoveryDrafts.keys().next();
+					if (!oldest.done) recoveryDrafts.delete(oldest.value);
+				}
+				// Update this turn's guard without re-blocking a newer user turn.
+				block.reason = `Could not save the IDE review because ${STALE_BASE}. Nothing from the review was written. Use read_ide_draft to recover the accepted text. Wait for the user to ask before opening a new review`;
+				ui.notify(`Could not save IDE review for ${path}: ${STALE_BASE}. Your file was not overwritten. The draft was kept; ask Pi to retry against the current file.`, "warning");
+			} else {
+				ui.notify(`Could not save IDE review for ${path}: ${errorMessage(error)}`, "error");
+			}
 		} finally {
 			this.forget(review);
 		}
@@ -394,12 +437,12 @@ export function registerReviewTools(pi: ExtensionAPI, reviews: Reviews, currentC
 	pi.registerTool({
 		name: "read_ide_draft",
 		label: "read IDE draft",
-		description: "Read pending IDE proposal text for a path (optional offset and limit), not the actual file on disk.",
+		description: "Read a pending IDE proposal or a recovered draft from a save conflict (optional offset and limit), not the file on disk.",
 		parameters: read.parameters,
 		async execute(id, params, signal, onUpdate, ctx) {
 			const reader = createReadToolDefinition(ctx.cwd, { autoResizeImages: false, operations: {
 				access: async (path) => {
-					if (!reviews.getDraft(path)) throw new Error(`No pending IDE draft for ${path}; use read for the file on disk.`);
+					if (!reviews.hasReadableDraft(path)) throw new Error(`No pending or recovered IDE draft for ${path}; use read for the file on disk.`);
 				},
 				readFile: async (path) => Buffer.from(await reviews.readDraft(path)),
 			} });

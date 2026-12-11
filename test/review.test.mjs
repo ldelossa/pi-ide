@@ -229,6 +229,63 @@ test("Pi and Neovim: chat, revise in place, accept, reject, and protect concurre
 	await assert.rejects(readFile(join(workspace, "disconnect.txt")), { code: "ENOENT" });
 });
 
+test("saving a dirty original retains the stale draft for a safe retry", { skip: !plugin, timeout: 30000 }, async (t) => {
+	const { workspace, remote, runLua, prompt, notification, write, edit, toolResult } = await setup(t, plugin);
+	const path = join(workspace, "dirty-original.txt");
+	const original = "original first line\noriginal second line\n";
+	const saved = "my first line\noriginal second line\n";
+	const draftRead = { tool: "read_ide_draft", args: { path: "dirty-original.txt" } };
+	await writeFile(path, original);
+	await prompt("Propose a change to the second line", edit("dirty-original.txt", "original second line", "Pi's second line"), ack);
+	const tab = await remote("vim.api.nvim_get_current_tabpage()");
+	const originalTab = "vim.api.nvim_set_current_tabpage(vim.api.nvim_list_tabpages()[1])";
+	const reviewTab = `vim.api.nvim_set_current_tabpage(${tab})`;
+	await runLua(`
+		vim.api.nvim_buf_set_lines(0, 1, 2, false, {"my tweak to the proposal"});
+		_G.review_warning = nil;
+		vim.notify = function(message) _G.review_warning = message end;
+		${originalTab}; vim.cmd('edit dirty-original.txt');
+		vim.api.nvim_buf_set_lines(0, 0, 1, false, {'my first line'});
+		${reviewTab}; vim.cmd('write')
+	`);
+	assert.match(await remote("_G.review_warning or ''"), /Save or discard unsaved changes/);
+	assert.equal(await remote(tabs), "2");
+	assert.equal(await readFile(path, "utf8"), original);
+
+	const late = await prompt("Revise while I save the original and then accept the review",
+		{ ...edit("dirty-original.txt", "original second line", "late change"), before: async () => {
+			await runLua(`${originalTab}; vim.cmd('write'); ${reviewTab}`);
+			assert.equal(await readFile(path, "utf8"), saved);
+			assert.equal(await remote(tabs), "2");
+			await runLua("vim.cmd('write')");
+			const notice = await notification(`Could not save IDE review for ${path}`);
+			assert.match(notice.message, /original file changed on disk.*draft was kept/);
+		} },
+		{ ...write("dirty-original.txt", "must not reopen"), sees: "save conflict; draft retained" },
+		{ ...draftRead, sees: "reconcile the two and stage a new review" }, ack);
+	const results = late.filter((record) => record.type === "tool_execution_end");
+	assert.deepEqual(results.map((record) => record.isError), [true, true, false]);
+	for (const blocked of results.slice(0, 2)) {
+		assert.match(JSON.stringify(blocked.result), /original file changed on disk.*read_ide_draft.*Wait for the user/);
+	}
+	assert.match(JSON.stringify(results[2].result), /original first line.*my tweak to the proposal/);
+	assert.equal(await remote(tabs), "1");
+	assert.equal(await readFile(path, "utf8"), saved);
+
+	const retry = await prompt("Retry against my saved changes",
+		{ tool: "read", args: { path: "dirty-original.txt" }, sees: "save conflict; draft retained" },
+		{ ...edit("dirty-original.txt", "original second line", "my tweak to the proposal"), sees: "my first line" }, ack);
+	assert.deepEqual(retry.filter((record) => record.type === "tool_execution_end").map((record) => record.isError), [false, false]);
+	assert.equal(await remote(tabs), "2");
+	assert.equal(await readFile(path, "utf8"), saved);
+	await runLua("vim.cmd('write')");
+	await notification(`Saved IDE review: ${path}`);
+	assert.equal(await readFile(path, "utf8"), "my first line\nmy tweak to the proposal\n");
+	const completed = await prompt("Is there still a draft?", draftRead, ack);
+	assert.equal(toolResult(completed)?.isError, true);
+	assert.match(JSON.stringify(toolResult(completed)?.result), /No pending or recovered IDE draft/);
+});
+
 test("live draft conflicts ask for consent and late revisions cannot revive a finished review", { skip: !plugin, timeout: 30000 }, async (t) => {
 	const { workspace, remote, runLua, prompt, notification, takeDialog, write, edit, toolResult } = await setup(t, plugin);
 	const path = join(workspace, "conflict.txt");
