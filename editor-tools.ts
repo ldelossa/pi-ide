@@ -76,6 +76,7 @@ async function permitted(ctx: ExtensionContext, auto: boolean, title: string, bo
 
 export class Walkthrough {
 	private active?: ActiveStop;
+	private approval?: { id: string; paths: Set<string> };
 	private seen = new Set<string>();
 
 	private readonly pi: ExtensionAPI;
@@ -86,7 +87,18 @@ export class Walkthrough {
 
 	reset(): void {
 		this.active = undefined;
+		this.approval = undefined;
 		this.seen.clear();
+	}
+
+	// Only Pi's confirmed preview can grant access. Editor notifications identify
+	// the active tour but must never add paths to its scope.
+	approve(id: string, stops: Stop[]): void {
+		this.approval = { id, paths: new Set(stops.map((stop) => stop.path)) };
+	}
+
+	covers(path: string): boolean {
+		return this.approval !== undefined && this.approval.id === this.active?.id && this.approval.paths.has(path);
 	}
 
 	update(params: unknown): void {
@@ -95,11 +107,15 @@ export class Walkthrough {
 		if (typeof value.id !== "string") return;
 		if (value.ended) {
 			if (this.active?.id === value.id) this.reset();
+			else if (this.approval?.id === value.id) this.approval = undefined;
 			return;
 		}
 		if (typeof value.title !== "string" || typeof value.path !== "string" || typeof value.note !== "string" ||
 			typeof value.index !== "number" || typeof value.total !== "number" || typeof value.line !== "number") return;
-		if (this.active?.id !== value.id) this.seen.clear();
+		if (this.active?.id !== value.id) {
+			this.seen.clear();
+			if (this.approval?.id !== value.id) this.approval = undefined;
+		}
 		const stop = this.active = value as ActiveStop;
 		const key = `${stop.id}:${stop.index}`;
 		if (this.seen.has(key)) return;
@@ -112,9 +128,19 @@ export class Walkthrough {
 		}, { triggerTurn: false, deliverAs: "steer" });
 	}
 
+	arrival(first?: { id: string; stop: Stop; total: number }): ReturnType<typeof textResult> {
+		// The first notification may arrive before or after the start acknowledgement.
+		const stop = this.active;
+		let heading = stop ? `Stop ${stop.index}/${stop.total} · ${target(stop)}` : "Walkthrough stop reached";
+		if (first && stop?.id !== first.id) {
+			heading = `Stop 1/${first.total} · ${target(first.stop)}\n${first.stop.note}`;
+		}
+		return textResult(`${heading}\nExplain this stop now: what the code does and why it matters here. Then wait for the user. Do not advance.`);
+	}
+
 	context(): string | null {
 		if (!this.active) return null;
-		return `<ide_walkthrough>\nThe active stop is separate from the editor cursor. Do not advance unless the user asks.\n${JSON.stringify(this.active).replaceAll("<", "\\u003c")}\n</ide_walkthrough>`;
+		return `<ide_walkthrough>\nUse navigate_walkthrough for next or previous only when the user asks. It reveals the stop itself. Do not call reveal_file to advance or repeat it. Questions do not move the tour.\n${JSON.stringify(this.active).replaceAll("<", "\\u003c")}\n</ide_walkthrough>`;
 	}
 }
 
@@ -137,7 +163,7 @@ export function registerEditorBufferTool(pi: ExtensionAPI, currentClient: () => 
 	});
 }
 
-export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => IdeClient | null): void {
+export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => IdeClient | null, walkthrough: Walkthrough): void {
 	pi.registerTool({
 		name: "reveal_file", label: "reveal file",
 		description: "Show one file location in the connected editor. Does not edit the file or advance a walkthrough.",
@@ -146,7 +172,8 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 		async execute(_id, params, signal, _update, ctx) {
 			const client = requireTool(currentClient, "revealFile");
 			const stop = location(params as Location, ctx.cwd);
-			if (!await permitted(ctx, settings(ctx.cwd).auto, "Reveal file in the editor?", target(stop, ctx.cwd), signal)) {
+			signal?.throwIfAborted();
+			if (!walkthrough.covers(stop.path) && !await permitted(ctx, settings(ctx.cwd).auto, "Reveal file in the editor?", target(stop, ctx.cwd), signal)) {
 				return textResult("Reveal declined. The editor did not navigate. Do not retry unless the user asks.");
 			}
 			if (currentClient() !== client) throw new Error("The editor connection changed before the reveal.");
@@ -156,10 +183,11 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 	});
 	pi.registerTool({
 		name: "start_walkthrough", label: "start walkthrough",
-		description: "Start a user-paced tour with an ordered list of file locations and a short explanation for each. Does not advance automatically.",
+		description: "Open the first stop of a user-paced walkthrough with a short note per location.",
+		promptGuidelines: ["Starting a walkthrough lands on stop 1. Explain it in the same response, just like a next or previous stop. A tour overview, editor note or navigation instructions alone are not an explanation."],
 		parameters: objectSchema({
 			title: { type: "string", minLength: 1, maxLength: 180 },
-			stops: { type: "array", minItems: 1, maxItems: 20, items: objectSchema({ ...locationFields,
+			stops: { type: "array", minItems: 1, maxItems: 100, items: objectSchema({ ...locationFields,
 				note: { type: "string", minLength: 1, maxLength: 1000 },
 			}, ["path", "line", "note"]) },
 		}, ["title", "stops"]),
@@ -168,16 +196,19 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 			if (!client.supportsTool("navigateWalkthrough")) throw new Error("This editor cannot navigate a walkthrough.");
 			const input = params as { title: string; stops: Stop[] };
 			const title = walkText(input.title, 180, "a title");
-			if (!Array.isArray(input.stops) || input.stops.length < 1 || input.stops.length > 20) throw new Error("Use 1–20 walkthrough stops.");
+			if (!Array.isArray(input.stops) || input.stops.length < 1 || input.stops.length > 100) throw new Error("Use 1–100 walkthrough stops.");
 			const stops = input.stops.map((stop) => ({ ...location(stop, ctx.cwd), note: walkText(stop.note, 1000, "a stop note") }));
 			const preferences = settings(ctx.cwd);
 			const preview = stops.map((stop, index) => `${index + 1}. ${target(stop, ctx.cwd)}`).join("\n");
-			if (!await permitted(ctx, preferences.auto, `Start walkthrough: ${title}?`, preview, signal)) {
+			const body = `Allow reveals anywhere in these files while this walkthrough is active?\n\n${preview}`;
+			if (!await permitted(ctx, preferences.auto, `Start walkthrough: ${title}?`, body, signal)) {
 				return textResult("Walkthrough declined. Do not retry unless the user asks.");
 			}
 			if (currentClient() !== client) throw new Error("The editor connection changed before the walkthrough.");
-			expectEditor(await client.callTool("startWalkthrough", { id: randomUUID(), title, stops, show_notes: preferences.editorNotes }, MAX_EDITOR_TIMEOUT_MS), "WALKTHROUGH_STARTED");
-			return textResult(`Started ${title} at stop 1 of ${stops.length}. The user controls when to move.`);
+			const id = randomUUID();
+			expectEditor(await client.callTool("startWalkthrough", { id, title, stops, show_notes: preferences.editorNotes }, MAX_EDITOR_TIMEOUT_MS), "WALKTHROUGH_STARTED");
+			if (!preferences.auto && currentClient() === client) walkthrough.approve(id, stops);
+			return walkthrough.arrival({ id, stop: stops[0], total: stops.length });
 		},
 	});
 	pi.registerTool({
@@ -189,7 +220,9 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 			const { action } = params as { action: string };
 			signal?.throwIfAborted();
 			const result = expectEditor(await client.callTool("navigateWalkthrough", { action }, MAX_EDITOR_TIMEOUT_MS), "WALKTHROUGH_MOVED", "WALKTHROUGH_BOUNDARY");
-			return textResult(result === "WALKTHROUGH_BOUNDARY" ? "No walkthrough stop in that direction." : action === "end" ? "Walkthrough ended." : "Moved to the requested walkthrough stop.");
+			if (result === "WALKTHROUGH_BOUNDARY") return textResult("No walkthrough stop in that direction.");
+			if (action === "end") return textResult("Walkthrough ended.");
+			return walkthrough.arrival();
 		},
 	});
 }

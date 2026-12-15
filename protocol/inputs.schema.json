@@ -51,7 +51,7 @@
       "properties": {
         "id": { "type": "string" }, "title": { "type": "string" }, "show_notes": { "type": "boolean" },
         "stops": {
-          "type": "array", "minItems": 1, "maxItems": 20,
+          "type": "array", "minItems": 1, "maxItems": 100,
           "items": {
             "type": "object", "additionalProperties": false, "required": ["path", "line", "note"],
             "properties": {

@@ -135,8 +135,8 @@
       "oneOf": [
         { "required": ["ended"], "properties": { "ended": { "const": true } } },
         { "required": ["title", "index", "total", "path", "line", "note", "noteShown"], "properties": {
-          "title": { "type": "string" }, "index": { "type": "integer", "minimum": 1, "maximum": 20 },
-          "total": { "type": "integer", "minimum": 1, "maximum": 20 }, "path": { "type": "string" },
+          "title": { "type": "string" }, "index": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "total": { "type": "integer", "minimum": 1, "maximum": 100 }, "path": { "type": "string" },
           "line": { "type": "integer", "minimum": 1 }, "column": { "type": "integer", "minimum": 1 },
           "note": { "type": "string" }, "noteShown": { "type": "boolean" }
         } }

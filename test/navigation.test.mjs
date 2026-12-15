@@ -2,7 +2,108 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Walkthrough } from "../editor-tools.ts";
 import { setup, plugin, tabs, ack, invoke, luaVal } from "./helpers/environment.mjs";
+
+test("walkthrough permissions require both the approved file list and the active tour ID", () => {
+	const tour = new Walkthrough({ sendMessage() {} });
+	const stop = { path: "/src/a.c", line: 1, note: "Start" };
+	const event = { ...stop, id: "tour", title: "A", index: 1, total: 1 };
+	tour.approve(event.id, [stop]);
+	assert.equal(tour.covers(stop.path), false);
+	tour.update(event);
+	assert.equal(tour.covers(stop.path), true);
+	tour.update({ ...event, path: "/src/b.c" });
+	assert.equal(tour.covers("/src/b.c"), false);
+	tour.update({ ...event, id: "replacement" });
+	tour.update(event);
+	assert.equal(tour.covers(stop.path), false);
+	tour.approve(event.id, [stop]);
+	tour.reset(); // disconnect or session shutdown
+	tour.update(event);
+	assert.equal(tour.covers(stop.path), false);
+});
+
+test("the first model reply gets the stop and explanation cue before any navigation", { skip: !plugin, timeout: 20000 }, async (t) => {
+	const { workspace, remote, prompt, takeDialog, requests, messages, toolResult } = await setup(t, plugin);
+	await writeFile(join(workspace, "rx.c"), "void interrupt() { schedule_poll(); }\nvoid poll() { read_descriptor(); }\n");
+	const stops = [
+		{ path: "rx.c", line: 1, note: "The interrupt schedules polling." },
+		{ path: "rx.c", line: 2, note: "The poll callback reads the descriptor." },
+	];
+	const explanation = "Explain this stop now";
+	async function checkArrival(turn, index) {
+		const records = await turn;
+		const output = toolResult(records).result.content[0].text;
+		assert.match(output, new RegExp(`Stop ${index}/2 .*rx.c:${index}`));
+		assert.ok(output.includes(explanation));
+		// Check what Pi actually sends, not the scripted assistant's reply.
+		const request = requests.at(-1);
+		assert.ok(request.messages.some((m) => m.role === "tool" && JSON.stringify(m).includes(explanation)));
+		const context = request.messages.findLast((m) => JSON.stringify(m).includes("<ide_walkthrough>"));
+		assert.ok(JSON.stringify(context).includes(stops[index - 1].note));
+		assert.equal(await remote("vim.fn.line('.')"), String(index));
+	}
+	const start = prompt("Walk me through RX", invoke("start_walkthrough", { title: "RX", stops }), ack);
+	(await takeDialog("confirm"))(true);
+	await checkArrival(start, 1);
+	const notes = async () => (await messages()).filter((m) => m.customType === "pi-ide.walkthrough-note");
+	assert.deepEqual((await notes()).map((m) => m.content.split("\n").at(-1)), [stops[0].note]);
+	await prompt("Why defer polling?", ack);
+	assert.equal(await remote("vim.fn.line('.')"), "1");
+	const move = (action) => prompt(action, invoke("navigate_walkthrough", { action }), ack);
+	await checkArrival(move("next"), 2);
+	await checkArrival(move("back"), 1);
+	assert.equal((await notes()).length, 2);
+	for (const action of ["back", "end"]) {
+		assert.ok(!toolResult(await move(action)).result.content[0].text.includes(explanation));
+	}
+});
+
+test("one approval covers listed files, not outside files or later walks", { skip: !plugin, timeout: 30000 }, async (t) => {
+	const { workspace, remote, runLua, prompt, takeDialog, toolResult } = await setup(t, plugin);
+	for (const path of ["a.c", "b.c", "b.c.extra"]) await writeFile(join(workspace, path), "one\ntwo\nthree\n");
+	const confirm = (r) => r.type === "extension_ui_request" && r.method === "confirm";
+	const start = async (paths, accept = true) => {
+		const stops = paths.map((path) => ({ path, line: 1, note: path }));
+		const turn = prompt("Start a tour", invoke("start_walkthrough", { title: "Tour", stops }), ack);
+		(await takeDialog("confirm"))(accept);
+		const records = await turn;
+		assert.equal(records.filter(confirm).length, 1);
+		assert.match(JSON.stringify(records.find(confirm)), /anywhere in these files/);
+		return toolResult(records);
+	};
+	const reveal = (path) => prompt("Show line 3", invoke("reveal_file", { path, line: 3 }), ack);
+	const decline = async (path) => {
+		const turn = reveal(path);
+		(await takeDialog("confirm"))(false);
+		assert.match(JSON.stringify(toolResult(await turn)), /declined/);
+	};
+	const withoutPrompt = async (turn) => {
+		const records = await turn;
+		assert.equal(records.some(confirm), false);
+		assert.equal(toolResult(records).isError, false);
+	};
+	assert.equal((await start(["a.c", "b.c"])).isError, false);
+	await withoutPrompt(reveal("./b.c")); // unvisited file, different line
+	assert.equal(await remote("vim.fn.expand('%:t')"), "b.c");
+	assert.equal(await remote("vim.fn.line('.')"), "3");
+	await decline("b.c.extra");
+	await withoutPrompt(prompt("Next", invoke("navigate_walkthrough", { action: "next" }), ack));
+	assert.equal(await remote("vim.fn.line('.')"), "1"); // reveal did not advance
+	await withoutPrompt(reveal(join(workspace, "a.c")));
+	await withoutPrompt(prompt("Previous", invoke("navigate_walkthrough", { action: "back" }), ack));
+	assert.match(JSON.stringify(await start(["b.c.extra"], false)), /declined/);
+	await decline("b.c.extra");
+	assert.equal((await start(["missing.c"])).isError, true);
+	await decline("missing.c");
+	await withoutPrompt(reveal("b.c")); // failed replacement preserved the original tour
+	assert.equal((await start(["a.c"])).isError, false);
+	await decline("b.c");
+	await withoutPrompt(reveal("a.c"));
+	await runLua("vim.cmd.PiWalkEnd()");
+	await decline("a.c");
+});
 
 test("walkthrough approval, editor notes, chat and editor navigation, and live buffer reads", { skip: !plugin, timeout: 30000 }, async (t) => {
 	const { workspace, remote, runLua, prompt, takeDialog, toolResult, messages } = await setup(t, plugin, { "pi-ide": { walkthroughNotes: "editor" } });
@@ -10,7 +111,7 @@ test("walkthrough approval, editor notes, chat and editor navigation, and live b
 	await writeFile(a, "first\nsaved\nlast\n");
 	await writeFile(b, "other\nstop\n");
 	await runLua(`vim.o.lines = 34; vim.o.columns = 100; vim.cmd.edit(${JSON.stringify(a)})`);
-	const line = "vim.api.nvim_win_get_cursor(0)[1]";
+	const line = "(function() for _, w in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_config(w).relative == '' then return tostring(vim.api.nvim_win_get_cursor(w)[1]) end end; return '' end)()";
 	const reveal = prompt("Reveal a.txt line 2", invoke("reveal_file", { path: "a.txt", line: 2 }), ack);
 	(await takeDialog("confirm"))(false);
 	assert.match(JSON.stringify(toolResult(await reveal)), /declined/);
@@ -38,6 +139,10 @@ test("walkthrough approval, editor notes, chat and editor navigation, and live b
 	assert.equal(notes.length, 2);
 	assert.match(notes[0].content, /First stop fixture/);
 	assert.match(notes[1].content, /Second stop fixture/);
+	// A Neovim-side jump re-anchors Pi's active stop.
+	await runLua("require('pi-ide.navigation').jump(2)");
+	const jumped = await prompt("Which stop is active?", { text: "second stop", sees: "b.txt" });
+	assert.match(JSON.stringify(jumped), /second stop/);
 	await runLua("vim.cmd.PiWalkEnd()");
 	assert.equal(await remote("#vim.api.nvim_list_wins()"), "1");
 });
@@ -59,15 +164,8 @@ test("Neovim UI text: walkthrough notes, status window, and diff panes", { skip:
 		end
 		return ''
 	end)()`);
-	const noteFocusable = () => remote(`(function()
-		for _, w in ipairs(vim.api.nvim_list_wins()) do
-			local c = vim.api.nvim_win_get_config(w)
-			if c.relative == 'win' then return c.focusable and 'focus' or 'nofocus' end
-		end
-		return 'none'
-	end)()`);
 
-	// Walkthrough note text is rendered per stop and never takes focus.
+	// Walkthrough note text renders per stop; the peek also shows the stop list.
 	const start = prompt("Walk me through", invoke("start_walkthrough", { title: "UI tour", stops: [
 		{ path: "a.txt", line: 2, note: "Note one" }, { path: "a.txt", line: 3, note: "Note two" },
 	] }), ack);
@@ -76,9 +174,6 @@ test("Neovim UI text: walkthrough notes, status window, and diff panes", { skip:
 	const noteOne = await floating("Note one");
 	assert.match(noteOne, /Stop 1\/2/);
 	assert.match(noteOne, /Note one/);
-	assert.match(noteOne, /PiWalkNext/);
-	assert.equal(await noteFocusable(), "nofocus");
-	assert.equal(await remote("vim.api.nvim_win_get_config(0).relative == '' and 'normal' or 'floating'"), "normal");
 
 	await runLua("vim.cmd.PiWalkNext()");
 	const noteTwo = await floating("Note two");
@@ -119,6 +214,184 @@ test("Neovim UI text: walkthrough notes, status window, and diff panes", { skip:
 	assert.equal(await readFile(path, "utf8"), "proposal\n");
 });
 
+test("reveal replaces any transient buffer and opens a new window for protected views", { skip: !plugin, timeout: 30000 }, async (t) => {
+	const { workspace, remote, runLua } = await setup(t, plugin, undefined, { editorOnly: true });
+	const path = join(workspace, "target.c");
+	await writeFile(path, "void fn(void) {}\nvoid other(void) {}\n");
+	const nav = (body) => remote(`(function() local ok, res = pcall(function() ${body} end); if ok then return vim.json.encode({ ok = true, value = res }) end; return vim.json.encode({ ok = false, error = tostring((type(res) == "table" and (res.message or res)) or res) }) end)()`);
+	const setOnly = (buftype, name = "", content = ["placeholder"]) => runLua(`local b = vim.api.nvim_create_buf(false, false)
+		vim.bo[b].buftype = ${luaVal(buftype)}; vim.bo[b].bufhidden = 'wipe'
+		vim.api.nvim_buf_set_lines(b, 0, -1, false, ${luaVal(content)})
+		vim.bo[b].modified = false
+		${name ? `vim.api.nvim_buf_set_name(b, ${luaVal(name)})` : ""}
+		vim.api.nvim_win_set_buf(0, b)`);
+	const reveal = () => nav(`return require("pi-ide.navigation").reveal(${luaVal({ path, line: 2 })})`);
+	// Start pages and scratch buffers take several forms; any non-interactive
+	// buffer is replaced in place.
+	for (const buftype of ["nofile", "nowrite"]) {
+		await setOnly(buftype);
+		const r = JSON.parse(await reveal());
+		assert.equal(r.ok, true, JSON.stringify(r));
+		assert.equal(await remote("vim.fn.expand('%:t')"), "target.c");
+		assert.equal(await remote("vim.fn.line('.')"), "2");
+		assert.equal(await remote("vim.bo.buftype"), "");
+		assert.equal(await remote("#vim.api.nvim_list_wins()"), "1");
+	}
+	// A protected view (e.g. terminal or quickfix) is preserved; reveal opens a
+	// new window instead of clobbering it.
+	await setOnly("quickfix", "", ["error list"]);
+	const r = JSON.parse(await reveal());
+	assert.equal(r.ok, true);
+	assert.equal(await remote("vim.fn.expand('%:t')"), "target.c");
+	assert.equal(await remote("#vim.api.nvim_list_wins()"), "2");
+	const types = JSON.parse(await remote(`vim.json.encode(vim.tbl_map(function(w) return vim.bo[vim.api.nvim_win_get_buf(w)].buftype end, vim.api.nvim_list_wins()))`));
+	assert.ok(types.includes("quickfix"));
+	assert.ok(types.includes(""));
+	await runLua("vim.cmd('only')");
+	// A walkthrough from a dashboard-only window works the same way.
+	await setOnly("nofile", "", ["Welcome"]);
+	const start = JSON.parse(await nav(`return require("pi-ide.navigation").start(${luaVal({ id: "t", title: "T", show_notes: false, stops: [{ path, line: 2, note: "Second function" }] })}, { id = 1 })`));
+	assert.equal(start.ok, true);
+	assert.equal(await remote("vim.fn.expand('%:t')"), "target.c");
+	assert.equal(await remote("vim.fn.line('.')"), "2");
+});
+
+test("walkthrough peek lists stops, shows notes and jump re-anchors navigation", { skip: !plugin, timeout: 30000 }, async (t) => {
+	const { workspace, remote, runLua } = await setup(t, plugin, undefined, { editorOnly: true });
+	const a = join(workspace, "a.c"), b = join(workspace, "b.c");
+	await writeFile(a, "one\ntwo\nthree\n");
+	await writeFile(b, "alpha\nbeta\ngamma\n");
+	await runLua(`vim.o.lines = 40; vim.o.columns = 120; vim.cmd.edit(${luaVal(a)})`);
+	const nav = (body) => remote(`(function() local ok, res = pcall(function() ${body} end); if ok then return vim.json.encode({ ok = true, value = res }) end; return vim.json.encode({ ok = false, error = tostring((type(res) == "table" and (res.message or res)) or res) }) end)()`);
+	const floats = async () => JSON.parse(await remote(`(function()
+		local out = {}
+		for _, w in ipairs(vim.api.nvim_list_wins()) do
+			local c = vim.api.nvim_win_get_config(w)
+			if c.relative ~= '' then
+				out[#out+1] = { text = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false), '\\n'), focusable = c.focusable ~= false, col = c.col }
+			end
+		end
+		return vim.json.encode(out)
+	end)()`));
+	const reserved = async () => remote(`(function()
+		local ns = vim.api.nvim_get_namespaces()['pi-ide-peek']
+		local bufnr
+		for _, w in ipairs(vim.api.nvim_list_wins()) do
+			if vim.api.nvim_win_get_config(w).relative == '' then bufnr = vim.api.nvim_win_get_buf(w) end
+		end
+		if not ns or not bufnr then return 'false' end
+		for _, m in ipairs(vim.api.nvim_buf_get_extmarks(bufnr, ns, 0, -1, { details = true })) do
+			if m[4] and m[4].virt_lines then return 'true' end
+		end
+		return 'false'
+	end)()`);
+
+	const start = JSON.parse(await nav(`return require("pi-ide.navigation").start(${luaVal({ id: "t", title: "Tour", show_notes: true, stops: [
+		{ path: a, line: 2, note: "First stop" }, { path: b, line: 3, note: "Second stop" }, { path: a, line: 1, note: "Third stop" },
+	] })}, { id = 1 })`));
+	assert.equal(start.ok, true);
+
+	let windows = await floats();
+	assert.equal(windows.length, 2);
+	const note = windows.find((w) => w.text.includes("First stop"));
+	const list = windows.find((w) => w.text.includes("a.c:2") && w.text.includes("b.c:3") && w.text.includes("a.c:1"));
+	assert.ok(note, JSON.stringify(windows));
+	assert.ok(list, JSON.stringify(windows));
+	assert.match(note.text, /Stop 1\/3/);
+	assert.equal(note.focusable, false);
+	assert.equal(list.focusable, true);
+	assert.equal(await reserved(), "true");
+
+	// Jump to the second stop re-anchors code and note, and pushes code down.
+	const jump = JSON.parse(await nav(`return require("pi-ide.navigation").jump(2)`));
+	assert.equal(jump.ok, true);
+	assert.equal(await remote("vim.fn.expand('%:t')"), "b.c");
+	assert.equal(await remote("vim.fn.line('.')"), "3");
+	assert.equal(await reserved(), "true");
+	windows = await floats();
+	assert.ok(windows.some((w) => w.text.includes("Second stop")), JSON.stringify(windows));
+
+	// next/prev move from the jumped-to location.
+	assert.equal(JSON.parse(await nav(`return require("pi-ide.navigation").move("next", { id = 1 })`)).value, true);
+	assert.equal(await remote("vim.fn.expand('%:t')"), "a.c");
+	assert.equal(await remote("vim.fn.line('.')"), "1");
+	assert.equal(JSON.parse(await nav(`return require("pi-ide.navigation").move("back", { id = 1 })`)).value, true);
+	assert.equal(await remote("vim.fn.expand('%:t')"), "b.c");
+	assert.equal(await remote("vim.fn.line('.')"), "3");
+
+	// Dismissing closes both panes and clears the reserved space.
+	await nav(`require("pi-ide.navigation").dismiss()`);
+	assert.equal((await floats()).length, 0);
+	assert.equal(await remote("tostring(require('pi-ide.peek').is_open())"), "false");
+	assert.equal(await reserved(), "false");
+
+	// Re-opening re-anchors the active stop and focuses the list.
+	const reopen = JSON.parse(await nav(`return require("pi-ide.navigation").peek()`));
+	assert.equal(reopen.ok, true);
+	assert.equal((await floats()).length, 2);
+	assert.equal(await remote(`(function() for _, w in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_config(w).relative == '' then return vim.fn.fnamemodify(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)), ':t') end end; return '' end)()`), "b.c");
+	assert.equal(await remote(`(function() for _, w in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_config(w).relative == '' then return tostring(vim.api.nvim_win_get_cursor(w)[1]) end end; return '' end)()`), "3");
+	assert.equal(await remote("tostring(vim.api.nvim_win_get_config(vim.api.nvim_get_current_win()).relative ~= '')"), "true");
+	assert.equal(await reserved(), "true");
+	await nav(`require("pi-ide.navigation").dismiss()`);
+});
+
+test("walkthrough peek guards and keybindings move, preview, jump and dismiss", { skip: !plugin, timeout: 30000 }, async (t) => {
+	const { workspace, remote, runLua } = await setup(t, plugin, undefined, { editorOnly: true });
+	const a = join(workspace, "k.c"), b = join(workspace, "k2.c");
+	await writeFile(a, "a1\na2\na3\n");
+	await writeFile(b, "b1\nb2\nb3\n");
+	await runLua(`vim.o.lines = 40; vim.o.columns = 120; vim.cmd.edit(${luaVal(a)})`);
+	const nav = (body) => remote(`(function() local ok, res = pcall(function() ${body} end); if ok then return vim.json.encode({ ok = true, value = res }) end; return vim.json.encode({ ok = false, error = tostring((type(res) == "table" and (res.message or res)) or res) }) end)()`);
+	const floats = async () => JSON.parse(await remote(`(function()
+		local out = {}
+		for _, w in ipairs(vim.api.nvim_list_wins()) do
+			local c = vim.api.nvim_win_get_config(w)
+			if c.relative ~= '' then
+				out[#out+1] = { text = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w), 0, -1, false), '\\n'), focusable = c.focusable ~= false }
+			end
+		end
+		return vim.json.encode(out)
+	end)()`));
+	const codeFile = () => remote(`(function() for _, w in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_config(w).relative == '' then return vim.fn.fnamemodify(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)), ':t') end end; return '' end)()`);
+	const codeLine = () => remote(`(function() for _, w in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_config(w).relative == '' then return tostring(vim.api.nvim_win_get_cursor(w)[1]) end end; return '' end)()`);
+	const feed = (keys) => remote(`vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(${JSON.stringify(keys)}, true, false, true), 'xt', false)`);
+
+	// Guards: peek/jump without a walkthrough or without notes fail clearly.
+	assert.match(JSON.parse(await nav(`return require("pi-ide.navigation").peek()`)).error, /No active walkthrough/);
+	assert.match(JSON.parse(await nav(`return require("pi-ide.navigation").jump(1)`)).error, /No active walkthrough/);
+	await nav(`require("pi-ide.navigation").start(${luaVal({ id: "k", title: "K", show_notes: false, stops: [{ path: a, line: 1, note: "n" }] })}, { id = 1 })`);
+	assert.match(JSON.parse(await nav(`return require("pi-ide.navigation").peek()`)).error, /no editor notes/);
+	assert.match(JSON.parse(await nav(`return require("pi-ide.navigation").jump(9)`)).error, /out of range/);
+
+	// With notes, the keybindings are registered on the list buffer.
+	await nav(`require("pi-ide.navigation").start(${luaVal({ id: "k2", title: "K2", show_notes: true, stops: [
+		{ path: a, line: 2, note: "Stop A" }, { path: b, line: 3, note: "Stop B" }, { path: a, line: 3, note: "Stop C" },
+	] })}, { id = 1 })`);
+	const lhss = JSON.parse(await remote(`(function() for _, w in ipairs(vim.api.nvim_list_wins()) do local c = vim.api.nvim_win_get_config(w); if c.relative ~= '' and c.focusable then local out = {}; for _, m in ipairs(vim.api.nvim_buf_get_keymap(vim.api.nvim_win_get_buf(w), 'n')) do out[#out+1] = m.lhs:lower() end; return vim.json.encode(out) end end; return '[]' end)()`));
+	for (const key of ["<cr>", "<esc>", "q", "o"]) assert.ok(lhss.includes(key), `${key} not bound: ${JSON.stringify(lhss)}`);
+
+	// j moves the selection and previews the note without jumping the code.
+	await feed("j");
+	await runLua("vim.wait(50, function() return false end)");
+	let windows = await floats();
+	assert.ok(windows.some((w) => w.text.includes("Stop B")), JSON.stringify(windows));
+	assert.equal(await codeFile(), "k.c");
+	assert.equal(await codeLine(), "2");
+
+	// <CR> jumps to the selected stop.
+	await feed("<CR>");
+	await runLua("vim.wait(50, function() return false end)");
+	assert.equal(await codeFile(), "k2.c");
+	assert.equal(await codeLine(), "3");
+
+	// <Esc> dismisses and returns focus to the code window.
+	await feed("<Esc>");
+	await runLua("vim.wait(50, function() return false end)");
+	assert.equal((await floats()).length, 0);
+	assert.equal(await remote("tostring(vim.api.nvim_win_get_config(vim.api.nvim_get_current_win()).relative == '')"), "true");
+});
+
 test("navigation module code paths", { skip: !plugin, timeout: 30000 }, async (t) => {
 	const { workspace, remote, runLua } = await setup(t, plugin);
 	const a = join(workspace, "nav.txt");
@@ -134,7 +407,7 @@ test("navigation module code paths", { skip: !plugin, timeout: 30000 }, async (t
 	assert.equal((await start({ id: "x", title: "t", show_notes: false, stops: [{ path: "relative.txt", line: 1, note: "n" }] }, 1)).error, "Expected an absolute, normalized path");
 	assert.match((await start({ id: "x", title: "t", show_notes: false, stops: [{ path: a, line: 0, note: "n" }] }, 1)).error, /1-based line/);
 	assert.match((await start({ id: "x", title: "t", show_notes: false, stops: [{ path: a, line: 1, note: "" }] }, 1)).error, /short note/);
-	assert.match((await start({ id: "x", title: "t", show_notes: false, stops: Array.from({ length: 21 }, () => goodStop) }, 1)).error, /Invalid walkthrough/);
+	assert.match((await start({ id: "x", title: "t", show_notes: false, stops: Array.from({ length: 101 }, () => goodStop) }, 1)).error, /Invalid walkthrough/);
 
 	// Reveal errors.
 	const missing = join(workspace, "missing.txt");

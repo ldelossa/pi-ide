@@ -121,10 +121,11 @@ A disconnected session can still read recovered drafts.
 
 ## Navigation and live buffers
 
-Ask Pi to show you a file location or walk you through several stops. A walkthrough
-moves only when you ask Pi to go next/back or use `:PiWalkNext`, `:PiWalkPrev`,
-or `:PiWalkEnd` in Neovim. A separate reveal and follow-up questions do not
-advance it. Each visited stop is recorded in the Pi transcript once.
+Ask Pi to show you a file location or walk you through several stops.
+Starting a walkthrough opens the first stop and prompts Pi to explain the code there immediately.
+Ask Pi to go next or back, or use `:PiWalkNext`, `:PiWalkPrev` and `:PiWalkEnd` in Neovim.
+A separate reveal and follow-up questions do not advance the tour.
+Each visited stop is recorded in the Pi transcript once.
 
 Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`):
 
@@ -137,10 +138,16 @@ Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`
 }
 ```
 
-- `revealFile`: `ask` requires approval for each reveal or once for a whole tour.
-  `auto` allows navigation without asking. A repo cannot opt its users into auto.
-- `walkthroughNotes`: `chat` displays the notes in Pi. `editor` also requests an
-  optional non-focusable note in Neovim. `:PiWalkDismiss` closes it without moving.
+- `revealFile`: `ask` prompts before a standalone reveal or once when starting a walkthrough.
+  Approving a tour covers any line in the listed files while that tour is active.
+  Looking at another line does not move the tour, and files outside the list still require approval.
+  Ending or replacing the tour or disconnecting the editor clears that approval.
+  `auto` allows navigation without asking.
+  A repo cannot opt its users into auto.
+- `walkthroughNotes`: `chat` displays the notes in Pi. `editor` also opens a
+  peek overlay in Neovim: a stop list on the right and the current note on the
+  left, pushing the code down. Jump between stops with `j`/`k` and `<CR>`.
+  `:PiWalkDismiss` closes it and `:PiWalkPeek` reopens it at the current stop.
 
 `read_editor_buffer` reads an already-loaded ordinary Neovim buffer, including
 unsaved text, on demand. The ambient dirty indicator tells Pi when that matters.
@@ -351,7 +358,7 @@ Current editors advertise each supported tool in `tools/list`. Paths are absolut
 input positions use 1-based lines and UTF-8 byte columns.
 
 - `revealFile`: `path`, `line`, optional `column`. Returns `FILE_REVEALED`.
-- `startWalkthrough`: caller-owned `id`, `title`, 1–20 `stops` (reveal fields
+- `startWalkthrough`: caller-owned `id`, `title`, 1–100 `stops` (reveal fields
   and `note`), and `show_notes`. Opens stop one and returns `WALKTHROUGH_STARTED`.
 - `navigateWalkthrough`: `action` of `next`, `back`, or `end`. Returns
   `WALKTHROUGH_MOVED` or `WALKTHROUGH_BOUNDARY`. Editors also offer local controls.

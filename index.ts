@@ -327,7 +327,7 @@ async function autoConnect(ctx: ExtensionContext, options: { preferSticky: boole
 export default function (pi: ExtensionAPI) {
 	walkthrough = new Walkthrough(pi);
 	registerReviewTools(pi, reviews, () => client);
-	registerNavigationTools(pi, () => client);
+	registerNavigationTools(pi, () => client, walkthrough);
 	registerEditorBufferTool(pi, () => client);
 	registerLspTools(pi, reviews, () => client);
 
