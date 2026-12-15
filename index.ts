@@ -7,9 +7,9 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { IdeClient, isPidAlive, isPortListening, listLockfiles, type Lockfile, matchesCwd } from "./client.ts";
 import { registerReviewTools, Reviews } from "./reviews.ts";
-import { registerEditorBufferTool, registerNavigationTools, Walkthrough } from "./editor-tools.ts";
+import { navigationSettings, registerEditorBufferTool, registerNavigationTools, Walkthrough } from "./editor-tools.ts";
 import { registerLspTools } from "./lsp-tools.ts";
-import { createToolExposure } from "./tool-exposure.ts";
+import { createToolExposure, editorCapabilities, presentationGuidance } from "./tool-exposure.ts";
 
 type Selection = { startLine: number; endLine: number; text: string };
 type EditorState = { filePath: string | null; cursorLine: number | null; selection: Selection | null; modified?: boolean };
@@ -377,9 +377,26 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("context", async (event) => {
+	pi.on("before_agent_start", async (event) => {
+		const guidance = presentationGuidance(editorCapabilities(client, pi.getActiveTools()));
+		if (guidance) return { systemPrompt: event.systemPrompt + "\n\n" + guidance };
+	});
+
+	pi.on("context", async (event, ctx) => {
 		const latestUser = event.messages.findLast((message) => message.role === "user");
 		const blocks: string[] = [];
+		// An empty window or a focused peek has no file selection, but the
+		// editor is still available. Keep connection data out of the transcript.
+		if (client?.isConnected()) {
+			const capabilities = editorCapabilities(client, pi.getActiveTools());
+			const connection = {
+				editor: client.lockfile.ideName,
+				capabilities,
+				walkthroughNotes: capabilities.includes("walkthrough")
+					? (navigationSettings(ctx.cwd).editorNotes ? "editor" : "chat") : undefined,
+			};
+			blocks.push(`<ide_connection>\n${JSON.stringify(connection).replaceAll("<", "\\u003c")}\n</ide_connection>`);
+		}
 		const editor = renderEditorBlock();
 		if (editor) blocks.push(editor);
 		const activeStop = walkthrough?.context();

@@ -16,8 +16,13 @@
       "properties": {
         "old_file_path": { "type": "string" }, "new_file_path": { "type": "string" },
         "old_file_contents": { "type": "string" }, "new_file_contents": { "type": "string" },
+        "refresh_after_save": { "type": "boolean" },
         "tab_name": { "type": "string" }
       }
+    },
+    "refreshReview": {
+      "type": "object", "additionalProperties": false, "required": ["tab_name"],
+      "properties": { "tab_name": { "type": "string" } }
     },
     "getReviewDraft": {
       "type": "object", "additionalProperties": false, "required": ["tab_name"],
@@ -64,13 +69,13 @@
     },
     "navigateWalkthrough": {
       "type": "object", "additionalProperties": false, "required": ["action"],
-      "properties": { "action": { "type": "string", "enum": ["next", "back", "end"] } }
+      "properties": { "action": { "type": "string", "enum": ["next", "back", "end", "jump"] }, "index": { "type": "integer", "minimum": 1 } }
     },
     "readEditorBuffer": {
       "type": "object", "additionalProperties": false, "required": ["path"],
       "properties": {
         "path": { "type": "string" }, "offset": { "type": "integer", "minimum": 1 },
-        "limit": { "type": "integer", "minimum": 1 }
+        "limit": { "type": "integer", "minimum": 1 }, "continuation": { "type": "string" }
       }
     },
     "lspRequest": {

@@ -100,6 +100,7 @@ export class IdeClient {
 	public supportsReviews = false;
 	public supportsDrafts = false;
 	private toolNames = new Set<string>();
+	private toolInputs = new Map<string, Set<string>>();
 	private pending = new Map<string, Pending>();
 	public onNotification: NotificationHandler = () => {};
 	public onClose: () => void = () => {};
@@ -127,8 +128,10 @@ export class IdeClient {
 				clientInfo: { name: "pi-ide", version: "0.1.0" },
 			}, 3000);
 			const result = await this.request("tools/list", undefined, 1500).catch(() => null) as
-				| { tools?: { name: string }[] } | null;
-			const names = new Set(Array.isArray(result?.tools) ? result.tools.map((tool) => tool?.name) : []);
+				| { tools?: { name: string; inputSchema?: { properties?: Record<string, unknown> } }[] } | null;
+			const tools = Array.isArray(result?.tools) ? result.tools : [];
+			this.toolInputs = new Map(tools.map((tool) => [tool?.name, new Set(Object.keys(tool?.inputSchema?.properties ?? {}))]));
+			const names = new Set(tools.map((tool) => tool?.name));
 			this.toolNames = names;
 			this.supportsReviews = names.has("openReview") && names.has("updateDiff");
 			this.supportsDrafts = this.supportsReviews && names.has("getReviewDraft");
@@ -143,6 +146,10 @@ export class IdeClient {
 
 	supportsTool(name: string): boolean {
 		return this.toolNames.has(name);
+	}
+
+	supportsInput(name: string, field: string): boolean {
+		return this.toolInputs.get(name)?.has(field) ?? false;
 	}
 
 	isConnected(): boolean {

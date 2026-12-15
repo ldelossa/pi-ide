@@ -21,6 +21,27 @@ test("protocol rejects drift in input fields, marker tuples, review decisions an
 	payload("updateDiff", ["DIFF_UPDATED"]);
 });
 
+test("post-save refresh skips newer changes and never accepts a different disk write", { skip: !plugin }, async (t) => {
+	const { workspace, lockDir, runLua } = await setup(t, plugin, undefined, { editorOnly: true });
+	const ide = await connectIde(t, lockDir);
+	const call = async (name, args) => decode(name, await ide.callTool(name, input(name, args), 2500));
+	for (const dirty of [false, true]) {
+		const path = join(workspace, String(dirty));
+		const tab = { tab_name: "review-" + dirty };
+		await writeFile(path, "base\n");
+		await runLua("vim.o.autoread=false; vim.cmd.edit(" + luaVal(path) + "); original=vim.api.nvim_get_current_buf()");
+		await call("openReview", { ...tab, old_file_path: path, new_file_path: path, old_file_contents: "base\n",
+			new_file_contents: "approved\n", refresh_after_save: true });
+		await runLua("vim.cmd.write()");
+		if (dirty) await runLua('vim.api.nvim_buf_set_lines(original,0,1,false,{"still editing"})');
+		await writeFile(path, dirty ? "approved\n" : "unrelated write\n");
+		assert.deepEqual(await call("refreshReview", tab), ["REVIEW_REFRESH_SKIPPED"]);
+		const live = await call("readEditorBuffer", { path });
+		assert.equal(live.text, dirty ? "still editing\n" : "base\n");
+		assert.equal(live.modified, dirty);
+	}
+});
+
 test("every Pi LSP tool emits contracted editor arguments; waiting only requests discovery", async () => {
 	const registered = [];
 	const operations = new Set();
@@ -86,12 +107,19 @@ test("reference Neovim advertises the contract and exchanges conforming results 
 	}
 	const tab = { tab_name: "diff" };
 	const diff = { ...tab, old_file_path: path, new_file_path: path, new_file_contents: "proposal\n" };
-	const [, revision] = await call("openReview", { ...diff, old_file_contents: source });
+	const [, revision] = await call("openReview", { ...diff, old_file_contents: source, refresh_after_save: true });
 	assert.deepEqual(await call("getReviewDraft", tab), ["DIFF_DRAFT", revision, "proposal\n"]);
 	const update = { ...tab, new_file_contents: "revision\n", expected_revision: revision };
 	assert.equal((await call("updateDiff", update))[0], "DIFF_UPDATED");
 	assert.equal((await call("updateDiff", update))[0], "DIFF_STALE");
 	await runLua("vim.cmd.write()");
+	// Simulate Pi's successful write after the editor decision.
+	await writeFile(path, "revision\n");
+	const other = await connectIde(t, lockDir);
+	await assert.rejects(other.callTool("refreshReview", tab, 1000), /No accepted review/);
+	assert.deepEqual(await call("refreshReview", tab), ["REVIEW_REFRESHED"]);
+	assert.equal((await call("readEditorBuffer", { path })).text, "revision\n");
+	await assert.rejects(call("refreshReview", tab), /No accepted review/);
 	const classic = call("openDiff", { ...diff, tab_name: "classic" });
 	assert.equal(await remote("vim.wait(2000, function() return #vim.api.nvim_list_tabpages() == 2 end)"), "true");
 	await runLua("vim.cmd.tabclose()");

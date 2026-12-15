@@ -14,7 +14,11 @@ type EditResult = { status: "stage"; path: string; sha256: string; edits: TextEd
 	| { status: "inspect_only"; reason: string; edit: unknown }
 	| { status: "no_edit" };
 type Server = { id: number; name: string; readiness?: "initializing" | "indexing" | "ready" | "unknown"; progress?: string };
-type Reply = { server?: Server; positionEncoding?: Encoding; truncated?: boolean; retryable?: boolean; result: unknown };
+type Reply = {
+	server?: Server; positionEncoding?: Encoding; truncated?: boolean; retryable?: boolean; result: unknown;
+	navigationTargets?: Record<string, { path: string; line: number; column?: number }>;
+	navigationTargetsTruncated?: boolean;
+};
 
 const LSP_TIMEOUT_MS = 6500;
 const MAX_SOURCE_BYTES = 1024 * 1024;
@@ -117,6 +121,8 @@ async function waitReady(client: IdeClient, path: string, id: number | undefined
 	}
 }
 
+const NAVIGATION_GUIDANCE = "For LSP results, use navigationTargets for reveal_file or walkthrough stops. Keys point to raw ranges (JSON Pointer); copy the matching path, line and optional column unchanged. Raw LSP lines and characters are zero-based and encoding-dependent. Never guess a byte column. If no target is provided, verify the file and use the 1-based line only.";
+
 const point = {
 	line: { ...positive, description: "1-based line of the symbol in the editor buffer" },
 	column: { ...positive, description: "1-based UTF-8 byte column of the symbol in the editor buffer" },
@@ -164,7 +170,8 @@ export function registerLspTools(pi: ExtensionAPI, reviews: Reviews, currentClie
 			description: `${def.purpose} Requires a loaded file with an attached language server.`,
 			promptGuidelines: operation === "wait_ready" ? [
 				"LSP results flagged retryable can be incomplete, even if empty. Prefer independent work during indexing. If needed, call lsp_wait_ready once with the same path and server_id, then retry the query at most once. Unknown readiness is not ready, and a timeout does not imply indexing. If still uncertain, use text search or report the limitation. Never loop or repeat a staged edit.",
-			] : undefined,
+			] : !def.edit && !["servers", "completion", "signature_help", "code_actions"].includes(operation)
+				? [NAVIGATION_GUIDANCE] : undefined,
 			parameters: objectSchema({
 				path: pathField, ...(operation === "servers" ? {} : { server_id: { ...positive, description: "Select the attached server when multiple support this operation" } }),
 				...(def.at ? point : {}), ...(def.at === "range" ? rangeEnd : {}), ...def.extra,

@@ -257,7 +257,10 @@ export class Reviews {
 		const args = { old_file_path: path, new_file_path: path, new_file_contents: proposal, tab_name: review.id };
 		if (client.supportsReviews) {
 			try {
-				const result = await client.callTool("openReview", { ...args, old_file_contents: base?.toString("utf8") ?? "" }, IDE_TIMEOUT_MS);
+				const result = await client.callTool("openReview", {
+					...args, old_file_contents: base?.toString("utf8") ?? "",
+					...(client.supportsTool("refreshReview") ? { refresh_after_save: true } : {}),
+				}, IDE_TIMEOUT_MS);
 				expectMarker(result, "DIFF_OPENED");
 				review.revision = result.content[1]?.text;
 			} catch (error) {
@@ -339,6 +342,20 @@ export class Reviews {
 				}
 			});
 			recoveryDrafts.delete(path);
+			// The write already succeeded. Never report a refresh failure as a
+			// failed save, or replay the write after a disconnect.
+			if (review.client.supportsReviews && review.client.supportsTool("refreshReview")) {
+				try {
+					const reply = await review.client.callTool("refreshReview", { tab_name: review.id }, IDE_TIMEOUT_MS);
+					const marker = reply.content?.[0]?.text;
+					if (marker !== "REVIEW_REFRESHED" && marker !== "REVIEW_UNLOADED") {
+						throw new Error("the editor buffer may have changed");
+					}
+				} catch (error) {
+					ui.notify(`Saved IDE review: ${path}. Could not confirm editor refresh: ${errorMessage(error)}. Check the buffer before continuing.`, "warning");
+					return;
+				}
+			}
 			ui.notify(`Saved IDE review: ${path}`, "info");
 		} catch (error) {
 			if (error instanceof StaleReviewBaseError) {

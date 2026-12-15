@@ -5,6 +5,19 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setup, plugin, legacy, tabs, draftBuf, draftLine, ack, connectIde } from "./helpers/environment.mjs";
 
+test("accepting a zero-byte proposal refreshes to empty, not one blank line", { skip: !plugin }, async (t) => {
+	const { workspace, runLua, prompt, notification, write, toolResult } = await setup(t, plugin);
+	const path = join(workspace, "empty.txt");
+	await writeFile(path, "remove me\n");
+	await runLua('vim.cmd.edit("empty.txt")');
+	await prompt("Empty file", write(path, ""), ack);
+	await runLua("vim.cmd.write()");
+	assert.equal((await notification("Saved IDE review:")).message, `Saved IDE review: ${path}`);
+	const result = toolResult(await prompt("Check live text", { tool: "read_editor_buffer", args: { path } }, ack));
+	assert.equal(result.result.content[0].text.split("\n").slice(2).join("\n"), "");
+	assert.equal(await readFile(path, "utf8"), "");
+});
+
 test("Pi and Neovim: chat, revise in place, accept, reject, and protect concurrent changes", { skip: !plugin, timeout: 30000 }, async (t) => {
 	const { workspace, remote, runLua, prompt, notification, write, edit, toolResult, pi } = await setup(t, plugin);
 	const path = join(workspace, "review.txt");

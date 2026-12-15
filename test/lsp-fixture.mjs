@@ -3,12 +3,16 @@
 // Optional argv[2] modes:
 //   --no-resolve   codeActionProvider without resolveProvider
 //   --minimal      only a small subset of capabilities (for server-selection tests)
+//   --utf-8 / --utf-16 / --utf-32  Unicode navigation fixture with cross-file links
 //   --indexing     expose controllable serverStatus and work-done notifications
 //
 // Trigger behaviors are driven by request parameters (new_name / query / URI
 // suffix) so tests can reach error and edge-case paths deterministically.
 let buffer = Buffer.alloc(0);
 const mode = (process.argv[2] || "full").replace(/^--/, "");
+const navigation = mode.startsWith("utf-");
+let sourceUri;
+const span = (line, character) => ({ start: { line, character }, end: { line, character: character + 6 } });
 
 const URI = (p) => new URL(p, "file:///").href;
 
@@ -32,8 +36,12 @@ function handle({ id, method, params }) {
 	if (method === "initialized" && indexing) status(true);
 	if (id === undefined) return;
 
-	const uri = params?.textDocument?.uri;
-	const range = { start: { line: 0, character: 3 }, end: { line: 0, character: 9 } };
+	if (params?.textDocument?.uri) sourceUri = params.textDocument.uri;
+	const uri = params?.textDocument?.uri ?? sourceUri;
+	// "🚀 target" in the source and "α🚀 target" in the other file.
+	const range = span(0, ({ "utf-8": 5, "utf-32": 2 })[mode] ?? 3);
+	const destination = span(1, ({ "utf-8": 7, "utf-32": 3 })[mode] ?? 4);
+	const targetUri = navigation && uri ? new URL("target λ.c", uri).href : undefined;
 	const node = { name: "target", kind: 12, uri, range, selectionRange: range };
 	const edits = (newText) => [{ range, newText }];
 
@@ -49,7 +57,7 @@ function handle({ id, method, params }) {
 		case "initialize":
 			respond({
 				capabilities: {
-					positionEncoding: "utf-16", textDocumentSync: 1,
+					positionEncoding: navigation ? mode : "utf-16", textDocumentSync: 1,
 					definitionProvider: supported("textDocument/definition"),
 					declarationProvider: supported("textDocument/declaration"),
 					typeDefinitionProvider: supported("textDocument/typeDefinition"),
@@ -75,19 +83,32 @@ function handle({ id, method, params }) {
 		case "textDocument/definition":
 		case "textDocument/declaration":
 		case "textDocument/typeDefinition":
-			if (params.position.line !== 0 || params.position.character !== 3) throwErr(`bad request position ${params.position.character}`);
+			if (params.position.line !== 0 || params.position.character !== range.start.character) throwErr(`bad request position ${params.position.character}`);
+			else if (navigation && method === "textDocument/definition") respond([{
+				targetUri, targetRange: { start: { line: 0, character: 0 }, end: destination.end }, targetSelectionRange: destination,
+			}]);
 			else respond({ uri, range });
 			break;
 		case "textDocument/references":
 			if (indexing && params.context.includeDeclaration) throwErr("No references found at position");
-			else respond(indexing ? [] : [{ range }]);
+			else if (navigation) respond([
+				{ uri, range }, { uri: targetUri, range: destination }, { uri, range: span(0, 1) },
+				{ uri, range: span(0, 99) }, { uri: "untitled:virtual", range }, { uri: "file://other-host/test", range },
+				{ uri: new URL("missing.c", uri).href, range }, { uri: new URL("big.c", uri).href, range: destination },
+				{ uri: new URL("bad%FF.c", uri).href, range }, { uri: new URL("bad%ED%A0%80.c", uri).href, range },
+				{ uri: new URL("bad.c", uri).href, range },
+			]);
+			else respond(indexing ? [] : [{ uri, range }]);
 			break;
-		case "textDocument/implementation":
+		case "textDocument/implementation": respond([{ uri, range }]); break;
 		case "textDocument/documentHighlight":
 			respond([{ range }]);
 			break;
 		case "textDocument/hover": respond({ contents: "hover fixture" }); break;
-		case "textDocument/documentSymbol": respond([{ name: "sym", kind: 12, range, selectionRange: range }]); break;
+		case "textDocument/documentSymbol":
+			respond([{ name: "sym", kind: 12, range, selectionRange: range,
+				...(navigation ? { children: [{ name: "child", kind: 12, range, selectionRange: range }] } : {}) }]);
+			break;
 		case "workspace/symbol":
 			if (mode === "indexing") {
 				if (params.query === "finishSoon") setTimeout(() => status(false), 700);
@@ -98,6 +119,11 @@ function handle({ id, method, params }) {
 				if (params.query === "endIndex") progress(1, "end");
 			}
 			if (typeof params.query !== "string") throwErr("missing query");
+			else if (params.query === "bounded") {
+				// Keep the raw result size stable across different TMPDIR lengths.
+				const name = "s".repeat(Math.max(1, 240 - Buffer.byteLength(uri)));
+				respond(Array.from({ length: 115 }, () => ({ name, kind: 12, location: { uri, range } })));
+			}
 			else if (params.query === "many") respond(Array.from({ length: 50 }, (_, i) => ({ name: `ws${i}`, kind: 12, location: { uri, range } })));
 			else if (params.query === "huge") respond(Array.from({ length: 3000 }, (_, i) => ({ name: `symbol-number-${i}-with-a-fairly-long-name`, kind: 12, location: { uri, range } })));
 			else respond([{ name: params.query, kind: 12, location: { uri, range } }]);
@@ -108,10 +134,12 @@ function handle({ id, method, params }) {
 			else respond(params.position.character === 4 ? [node, { ...node, name: "second" }] : [node]);
 			break;
 		case "callHierarchy/incomingCalls":
-			respond([{ from: { ...params.item, name: "caller" }, fromRanges: [range] }]);
+			respond([{ from: { ...params.item, name: "caller", ...(navigation ? { uri: targetUri, selectionRange: destination } : {}) },
+				fromRanges: [navigation ? destination : range] }]);
 			break;
 		case "callHierarchy/outgoingCalls":
-			respond([{ to: { ...params.item, name: "callee" }, fromRanges: [range] }]);
+			respond([{ to: { ...params.item, name: "callee", ...(navigation ? { uri: targetUri, selectionRange: destination } : {}) },
+				fromRanges: [range] }]);
 			break;
 		case "typeHierarchy/supertypes":
 			respond([{ ...params.item, name: "parent" }]);
@@ -150,6 +178,7 @@ function handle({ id, method, params }) {
 				{ title: "Disabled fix", kind: "quickfix", disabled: { reason: "not available" } },
 				{ title: "Direct edit fix", kind: "quickfix", edit: { changes: { [uri]: edits("directfix") } } },
 				{ title: "Resolve returns command", kind: "quickfix", data: { uri, command: true } },
+				{ title: "a".repeat(299) + "λ", command: "fixture.forbidden" },
 			]);
 			break;
 		case "codeAction/resolve":

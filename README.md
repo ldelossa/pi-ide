@@ -121,11 +121,18 @@ A disconnected session can still read recovered drafts.
 
 ## Navigation and live buffers
 
-Ask Pi to show you a file location or walk you through several stops.
+Pi tells the model which IDE features are connected and enabled, even with no file selected.
+When an interactive tour or other editor presentation would help, Pi prompts the model to offer an IDE or chat choice once per task.
+Say “walk me through this in Neovim” or “explain this in chat” to choose directly.
+Ordinary questions and background lookups should not interrupt you with a choice.
+Choosing the IDE does not authorize file navigation or edits.
 Starting a walkthrough opens the first stop and prompts Pi to explain the code there immediately.
-Ask Pi to go next or back, or use `:PiWalkNext`, `:PiWalkPrev` and `:PiWalkEnd` in Neovim.
-A separate reveal and follow-up questions do not advance the tour.
-Each visited stop is recorded in the Pi transcript once.
+Ask Pi to go next, back, or directly to a numbered stop.
+Neovim also offers `:PiWalkNext`, `:PiWalkPrev`, `:PiWalkJump 4` and `:PiWalkEnd`.
+An unavailable stop does not advance the tour. Ask for a specific stop to skip it.
+Questions and standalone reveals do not advance the tour.
+A reveal dismisses the peek until you reopen it or move to another stop.
+Pi records every visit in order, including revisits, and requests an explanation after editor-initiated jumps.
 
 Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`):
 
@@ -146,11 +153,16 @@ Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`
   A repo cannot opt its users into auto.
 - `walkthroughNotes`: `chat` displays the notes in Pi. `editor` also opens a
   peek overlay in Neovim: a stop list on the right and the current note on the
-  left, pushing the code down. Jump between stops with `j`/`k` and `<CR>`.
-  `:PiWalkDismiss` closes it and `:PiWalkPeek` reopens it at the current stop.
+  left, pushing the code down.
+  Move with `j`/`k` or the arrow keys in the list to jump immediately.
+  Use `Ctrl-u`/`Ctrl-d` to scroll the note from the list, `<leader>l` to switch panes and `q` to dismiss.
+  `:PiWalkPeek` reopens the current stop.
+  If the editor lacks room, the note remains in Pi.
 
 `read_editor_buffer` reads an already-loaded ordinary Neovim buffer, including
-unsaved text, on demand. The ambient dirty indicator tells Pi when that matters.
+unsaved text, on demand.
+While a peek has focus, the ambient file and unsaved-change flag refer to its source.
+Long lines can be read in chunks using the returned `continuation` token.
 Ordinary `read` and shell commands still see the saved file; nothing is auto-saved.
 
 ## Language server tools
@@ -173,9 +185,12 @@ If a single retry is inconclusive, use text search or describe the limitation.
 | Discovery | `lsp_hover`, `lsp_document_symbols`, `lsp_workspace_symbols`, `lsp_incoming_calls`, `lsp_outgoing_calls`, `lsp_supertypes`, `lsp_subtypes`, `lsp_completion`, `lsp_signature_help` |
 | Editing | `lsp_prepare_rename`, `lsp_rename`, `lsp_code_actions`, `lsp_stage_code_action`, `lsp_format`, `lsp_range_format` |
 
-Input lines and UTF-8 byte columns are 1-based. Raw LSP result ranges are
-0-based and carry the server's position encoding. Queries return information
-without moving the editor. Reveal and walkthrough tools can use those results.
+LSP queries do not move the editor.
+For local results, supporting editors return `navigationTargets` that Pi can pass directly to `reveal_file` or use as walkthrough stops.
+Each target has a path, a 1-based line and, when verified, a 1-based UTF-8 byte column.
+For example, in `🚀 target`, the UTF-16 server offset for `target` is 3, but the editor column is 6.
+If the column cannot be verified, Pi can reveal just the line.
+Raw ranges stay zero-based in the server's encoding, including all edit ranges.
 
 Edits to the saved source file go through the existing diff review. A dirty
 source buffer must be saved explicitly before it can serve as an edit base.
@@ -318,6 +333,11 @@ An editor can advertise `openReview` and `updateDiff` together in `tools/list`.
   params are `{ tab_name, status, text? }`; `status` is `FILE_SAVED` or
   `DIFF_REJECTED`. `text` is required on acceptance and contains the exact
   accepted buffer contents, including any user edits.
+- When the editor advertises `refreshReview`, Pi sets `refresh_after_save: true` on `openReview`.
+  After the disk write succeeds, Pi calls `refreshReview` with the same `tab_name`.
+  The editor checks that the saved file matches the accepted text and the original buffer is still clean and unchanged.
+  Return `REVIEW_REFRESHED`, `REVIEW_UNLOADED` or `REVIEW_REFRESH_SKIPPED`.
+  A refresh warning does not mean the save failed.
 
 The editor should close a staged review if its owning client disconnects.
 
@@ -360,16 +380,24 @@ input positions use 1-based lines and UTF-8 byte columns.
 - `revealFile`: `path`, `line`, optional `column`. Returns `FILE_REVEALED`.
 - `startWalkthrough`: caller-owned `id`, `title`, 1–100 `stops` (reveal fields
   and `note`), and `show_notes`. Opens stop one and returns `WALKTHROUGH_STARTED`.
-- `navigateWalkthrough`: `action` of `next`, `back`, or `end`. Returns
+- `navigateWalkthrough`: `action` of `next`, `back`, or `end`.
+  Editors advertising the `index` input also support `jump` with an explicit 1-based stop number.
+  Returns
   `WALKTHROUGH_MOVED` or `WALKTHROUGH_BOUNDARY`. Editors also offer local controls.
 - `readEditorBuffer`: `path`, optional 1-based `offset` and `limit`. Returns
   a JSON text item with `path`, `modified`, `revision`, `offset`, `totalLines`,
   `text`, and optional `nextOffset` and `clippedLine`. Only reads loaded normal buffers.
   Complete pages include their terminating LF when present and can be concatenated if the revision is unchanged.
   A clipped line is incomplete; `nextOffset` points to the following line.
+  If the reply includes `continuation`, send it with the same path instead of `offset` to finish that line.
+  Follow successive tokens before using the final page's `nextOffset`.
+  Restart if the token is stale or the revision changes.
 - `lspRequest`: typed `operation`, source `path`, optional `server_id`, and
   method-specific point, range, or query fields. Returns a JSON text item with
   `result` and, for a selected server, `server` and optionally `positionEncoding`.
+  Optional `navigationTargets` maps JSON Pointers to ranges in the reply to ready-to-use `{path, line, column?}` locations.
+  For example, `/result/0/targetSelectionRange` identifies the symbol in the first definition link, not its enclosing declaration.
+  `navigationTargetsTruncated: true` indicates that some targets did not fit; `truncated` refers to the raw results instead.
   The `servers` operation returns entries with `id`, `name`, `operations`, optional `readiness` and optional `progress` (task title).
   Pi implements `lsp_wait_ready` by checking these entries, so editors need no separate wait RPC.
   Replies marked `retryable: true` may be incomplete and are never staged.
@@ -380,7 +408,10 @@ input positions use 1-based lines and UTF-8 byte columns.
 
 `walkthrough_changed` goes only to the connection that started the walkthrough.
 It reports `id`, `title`, 1-based `index`, `total`, the stop's location and note,
-and whether the note was actually shown (`noteShown`). Ending sends
+and whether the note was actually shown (`noteShown`).
+Editors can include `origin` (`pi` for a tool request or `editor` for local movement) to distinguish a delayed acknowledgement from a jump that needs a new explanation.
+For earlier editors Pi uses the timing of the navigation request.
+Ending sends
 `{ id, ended: true }`. A disconnect clears the tour.
 
 The `selection_changed` notification may additionally carry `modified` for an

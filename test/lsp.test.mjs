@@ -41,6 +41,7 @@ test("LSP queries use attached clients; edits require review and multi-file or r
 	const source = join(workspace, "source.txt"), secondary = join(workspace, "other.txt");
 	const fixture = fileURLToPath(new URL("./lsp-fixture.mjs", import.meta.url));
 	const original = "🚀 target\n";
+	await runLua("vim.o.autoread = false");
 	await writeFile(source, original);
 	await writeFile(secondary, original);
 	await runLua(`vim.cmd.edit(${JSON.stringify(source)}); local id = vim.lsp.start({ name = 'fixture-lsp', cmd = {${JSON.stringify(process.execPath)}, ${JSON.stringify(fixture)}}, root_dir = vim.uv.cwd() }); assert(id); assert(vim.wait(4000, function() return #vim.lsp.get_clients({bufnr=0}) == 1 end))`);
@@ -64,6 +65,7 @@ test("LSP queries use attached clients; edits require review and multi-file or r
 	const listed = JSON.parse(await result("lsp_code_actions"));
 	const actions = listed.result.actions;
 	assert.match(actions[0].unavailable, /commands are not executed/);
+	assert.equal(actions.at(-1).title, "a".repeat(299)); // UTF-8 clipping must not disconnect the editor
 	assert.match(await result("lsp_stage_code_action", { path: at.path, action_id: actions[1].id }), /pending IDE review/);
 	assert.equal(await readFile(source, "utf8"), original);
 	await runLua("vim.cmd.tabclose()");
@@ -74,6 +76,11 @@ test("LSP queries use attached clients; edits require review and multi-file or r
 	await runLua("vim.cmd.write()");
 	await notification("Saved IDE review:");
 	assert.equal(await readFile(source, "utf8"), "🚀 renamed\n");
+	assert.match(await result("read_editor_buffer", { path: at.path }), /🚀 renamed/);
+	assert.equal(await remote("tostring(vim.o.autoread)"), "false");
+	assert.match(await result("lsp_format", { path: at.path }), /pending IDE review/);
+	await runLua("vim.cmd.tabclose()");
+	await notification("Review discarded: " + source);
 	await runLua("vim.api.nvim_buf_set_lines(0, 0, 1, false, {'unsaved edit'})");
 	const dirty = toolResult(await prompt("Format the dirty buffer", invoke("lsp_format", { path: at.path }), ack));
 	assert.equal(dirty.isError, true);
@@ -160,7 +167,17 @@ test("LSP bridge code paths", { skip: !plugin, timeout: 60000 }, async (t) => {
 	const candidates = JSON.parse((await lspResult({ operation: "incoming_calls", path: src, line: 1, column: 7 })).text);
 	assert.equal(candidates.result.selectionRequired, true);
 	assert.equal(candidates.result.candidates.length, 2);
+	assert.deepEqual(candidates.navigationTargets["/result/candidates/1/selectionRange"], { path: src, line: 1, column: 6 });
 	assert.match((await lspResult({ operation: "incoming_calls", path: src, line: 1, column: 7, item: 5 })).err.message, /index is out of range/);
+
+	// Optional targets must never evict raw ranges to fit the response cap.
+	const bounded = await lspResult({ operation: "workspace_symbols", path: src, query: "bounded" });
+	assert.ok(Buffer.byteLength(bounded.text) <= 48000);
+	const symbols = JSON.parse(bounded.text);
+	assert.equal(symbols.result.length, 115);
+	assert.equal(symbols.truncated, undefined);
+	assert.equal(symbols.navigationTargetsTruncated, true);
+	assert.deepEqual(symbols.navigationTargets["/result/0/location/range"], { path: src, line: 1, column: 6 });
 
 	// Empty hierarchy result.
 	const empty = join(workspace, "empty.txt");

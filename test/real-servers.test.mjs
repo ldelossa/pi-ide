@@ -89,8 +89,14 @@ test("real language servers", { skip: !plugin, timeout: 180000 }, async (t) => {
 		assert.ok(["utf-8", "utf-16", "utf-32"].includes(definition.positionEncoding));
 		const location = Array.isArray(definition.result) ? definition.result[0] : definition.result;
 		assert.ok(location?.uri || location?.targetUri, JSON.stringify(definition));
+		const range = location.targetSelectionRange ?? location.targetRange ?? location.range;
+		const [target] = Object.values(definition.navigationTargets ?? {});
+		assert.equal(target?.path, path, JSON.stringify(definition));
+		assert.equal(target.line, range.start.line + 1);
+		assert.equal(target.column, range.start.character + 1); // These particular definitions start on ASCII-only lines.
 		const refs = await query("references", pos);
 		assert.ok(refs.result?.length >= 1, JSON.stringify(refs));
+		assert.ok(refs.navigationTargets?.["/result/0/range"]?.column, JSON.stringify(refs));
 		const symbols = await query("document_symbols");
 		assert.ok(symbols.result?.some((symbol) => symbol.name.includes("greet")), JSON.stringify(symbols));
 		const rename = await query("rename", { ...pos, new_name: "renamedSym" });

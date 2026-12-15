@@ -33,13 +33,26 @@ const names = async ({ prompt, requests }) => {
 	return requests.at(-1).tools.map(({ function: fn }) => fn.name);
 };
 
+function guidance(env) {
+	const messages = env.requests.at(-1).messages;
+	const system = JSON.stringify(messages.find((m) => m.role === "system")?.content);
+	const last = messages.at(-1).content;
+	const text = typeof last === "string" ? last : last.map((part) => part.text).join("\n");
+	const data = text.match(/<ide_connection>\n([^\n]+)\n<\/ide_connection>/);
+	return { system, connection: data ? JSON.parse(data[1]) : null };
+}
+
 function checkBase(tools) {
 	for (const name of ["read", "write", "edit", "read_ide_draft"]) assert.ok(tools.includes(name), name);
 	assert.ok(!tools.some((name) => name.startsWith("lsp_") || ["read_editor_buffer", "reveal_file", "start_walkthrough", "navigate_walkthrough"].includes(name)), tools.join(", "));
 }
 
 test("legacy connections do not advertise unsupported model tools", { skip: !legacy }, async (t) => {
-	checkBase(await names(await setup(t, legacy)));
+	const env = await setup(t, legacy);
+	checkBase(await names(env));
+	const { connection, system } = guidance(env);
+	assert.ok(connection && !connection.capabilities.includes("walkthrough"));
+	assert.doesNotMatch(system, /interactive IDE walkthrough/);
 });
 
 test("model tool list follows manual connect, disconnect and reconnect", { skip: !plugin, timeout: 20000 }, async (t) => {
@@ -51,18 +64,39 @@ test("model tool list follows manual connect, disconnect and reconnect", { skip:
 		await result;
 	};
 	checkBase(await names(env));
+	assert.equal(guidance(env).connection, null);
 	await toggle();
 	const connected = await names(env);
 	for (const name of ["reveal_file", "read_editor_buffer", "start_walkthrough", "navigate_walkthrough", "lsp_rename", "lsp_wait_ready"]) {
 		assert.ok(connected.includes(name), name);
 	}
+	const { connection, system } = guidance(env);
+	assert.equal(connection.editor, "Neovim");
+	assert.ok(connection.capabilities.includes("walkthrough"));
+	assert.equal(connection.walkthroughNotes, "chat");
+	assert.match(system, /ask once whether to use the IDE or chat/);
+	assert.match(system, /interactive IDE walkthrough or a written walkthrough/);
+	assert.match(system, /Honor an explicit choice/);
+	assert.match(system, /never replaces tool approvals/);
 	await toggle();
 	checkBase(await names(env));
+	assert.equal(guidance(env).connection, null);
+	assert.doesNotMatch(guidance(env).system, /interactive IDE walkthrough/);
 	await toggle();
 	assert.deepEqual((await names(env)).sort(), connected.sort());
+	assert.deepEqual(guidance(env).connection, connection);
+});
+
+test("start alone cannot advertise an unusable walkthrough", { skip: !plugin }, async (t) => {
+	const env = await setup(t, plugin, undefined, { piArgs: ["--tools", "read,start_walkthrough"] });
+	assert.deepEqual(await names(env), ["read"]);
+	assert.deepEqual(guidance(env).connection.capabilities, []);
+	assert.doesNotMatch(guidance(env).system, /interactive IDE walkthrough|start_walkthrough/);
 });
 
 test("connection never expands the Pi --tools allowlist", { skip: !plugin }, async (t) => {
 	const env = await setup(t, plugin, undefined, { piArgs: ["--tools", "read,reveal_file"] });
 	assert.deepEqual((await names(env)).sort(), ["read", "reveal_file"]);
+	assert.deepEqual(guidance(env).connection.capabilities, ["reveal_file"]);
+	assert.doesNotMatch(guidance(env).system, /interactive IDE walkthrough/);
 });
