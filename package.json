@@ -1,8 +1,13 @@
 {
 	"name": "@ldelossa/pi-ide",
-	"version": "0.4.0",
+	"version": "0.4.1",
 	"description": "Connect Pi to your editor for interactive diff reviews, guided code walkthroughs, unsaved buffer reads and language server tools.",
-	"keywords": ["pi-package", "pi", "ide", "neovim"],
+	"keywords": [
+		"pi-package",
+		"pi",
+		"ide",
+		"neovim"
+	],
 	"files": [
 		"client.ts",
 		"index.ts",
@@ -24,7 +29,9 @@
 	"bugs": "https://github.com/ldelossa/pi-ide/issues",
 	"type": "module",
 	"pi": {
-		"extensions": ["./index.ts"]
+		"extensions": [
+			"./index.ts"
+		]
 	},
 	"scripts": {
 		"check": "tsc --noEmit",
