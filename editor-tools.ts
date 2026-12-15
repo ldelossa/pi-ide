@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { relative, resolve } from "node:path";
-import { SettingsManager, type AgentEndEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SettingsManager, type AgentEndEvent, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext, type MessageStartEvent } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import type { IdeClient, McpResult } from "./client.ts";
+import { showAnswer, showPosition } from "./walkthrough-panel.ts";
+import { WalkthroughPrefetch } from "./walkthrough-prefetch.ts";
 
 export const pathField = { type: "string", minLength: 1, description: "Absolute path or path relative to Pi's working directory" };
 export const positive = { type: "integer", minimum: 1 };
@@ -39,12 +41,18 @@ export function decodeEditor<T>(result: McpResult): T {
 
 type Location = { path: string; line: number; column?: number };
 type Stop = Location & { note: string };
-type ActiveStop = Stop & { id: string; title: string; index: number; total: number; noteShown: boolean };
+type ActiveStop = Stop & { id: string; title: string; index: number; total: number; noteShown: boolean; peekVisible?: boolean; revision?: number };
+type Snapshot = Partial<ActiveStop> & { ended?: boolean; origin?: "editor" | "pi"; change?: "visit" | "visibility" | "end" };
+const navigationActions = ["next", "back", "jump", "dismiss", "peek", "end", "status"];
 
-export function navigationSettings(cwd: string): { auto: boolean; editorNotes: boolean } {
+function quotaExceeded(error: unknown): boolean {
+	return /\b(?:usage limit (?:has been )?reached|usage_limit_reached|insufficient_quota|exceeded your current quota)\b/i.test(String(error));
+}
+
+export function navigationSettings(cwd: string): { auto: boolean; editorNotes: boolean; prefetch: boolean } {
 	const raw = (SettingsManager.create(cwd).getGlobalSettings() as Record<string, unknown>)["pi-ide"];
 	const value = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
-	return { auto: value.revealFile === "auto", editorNotes: value.walkthroughNotes === "editor" };
+	return { auto: value.revealFile === "auto", editorNotes: value.walkthroughNotes === "editor", prefetch: value.walkthroughPrefetch === 2 };
 }
 
 function location(value: Location, cwd: string): Location {
@@ -75,6 +83,14 @@ async function permitted(ctx: ExtensionContext, auto: boolean, title: string, bo
 	return allowed;
 }
 
+type Explanation = Pick<ActiveStop, "id" | "index"> & {
+	// Only automatic editor turns get a cancellable request identity.
+	requestId?: string;
+	signal?: AbortSignal;
+	superseded?: boolean;
+	answer?: string;
+};
+
 export class Walkthrough {
 	// Older editors do not identify the origin of a movement.
 	private pending = 0;
@@ -90,18 +106,278 @@ export class Walkthrough {
 
 	private active?: ActiveStop;
 	private explanationsPaused = false;
+	private readonly answers = new Map<number, string>();
+	private prefetch?: WalkthroughPrefetch;
+	private explaining?: Explanation;
+	private panel?: ExtensionUIContext;
+	private reader?: AbortController;
+	private waiting?: { stop: ActiveStop; explicit: boolean };
+	private settleTimer?: ReturnType<typeof setTimeout>;
 	private approval?: { id: string; paths: Set<string> };
 
 	private readonly pi: ExtensionAPI;
+	private readonly changed: () => void;
+	private revision = 0;
+	private starting?: string;
+	private frame?: { client: IdeClient | null; id?: string; revision: number };
 
-	constructor(pi: ExtensionAPI) {
+	constructor(pi: ExtensionAPI, changed = (): void => {}) {
 		this.pi = pi;
+		this.changed = changed;
 	}
 
-	reset(): void {
+	status(): string | undefined {
+		const stop = this.active;
+		if (!stop) return;
+		const visibility = stop.peekVisible === undefined ? "" : stop.peekVisible ? " · peek open" : " · peek hidden";
+		return `Walkthrough ${stop.index}/${stop.total}${visibility} · ${this.answers.size} cached`;
+	}
+
+	// A model command must use the position the model saw, not the position
+	// at tool execution time. A slash command uses the current live position.
+	capture(client: IdeClient | null): void {
+		this.frame = { client, id: this.active?.id, revision: this.revision };
+	}
+
+	async transition(client: IdeClient, ctx: ExtensionContext, args: Record<string, unknown>, command = false): Promise<string> {
+		const starting = typeof args.id === "string";
+		const tool = starting ? "startWalkthrough" : "navigateWalkthrough";
+		const sync = client.supportsInput("startWalkthrough", "expectedRevision") && client.supportsInput("navigateWalkthrough", "expectedRevision");
+		const status = args.action === "status";
+		const frame = command ? undefined : this.frame;
+		const expected = frame?.revision ?? this.revision;
+		if (!status && frame && (frame.client !== client || expected !== this.revision || frame.id !== this.active?.id)) {
+			throw new Error("The walkthrough changed since the request. Do not retry automatically.");
+		}
+		if (status && !sync) return "WALKTHROUGH_STATUS";
+		if (!starting && !status && !this.active) throw new Error("No active walkthrough.");
+		if (!sync && (args.action === "peek" || args.action === "dismiss")) throw new Error("This editor cannot control peek visibility from Pi.");
+		if (starting && this.pending) throw new Error("A walkthrough transition is already in progress.");
+		if (starting) this.starting = args.id as string;
+		const guard = sync && !status ? { expectedRevision: expected, id: starting ? args.id : this.active!.id } : {};
+		let reply: McpResult;
+		try {
+			reply = await this.request(() => client.callTool(tool, { ...args, ...guard }, MAX_EDITOR_TIMEOUT_MS));
+		} catch (error) {
+			// A timeout is not evidence the editor mutation failed. Read
+			// back the committed state once, without ever replaying the action.
+			if (sync && !status && client.isConnected() && /timed out/i.test(String(error))) {
+				await this.transition(client, ctx, { action: "status" }, true);
+				throw new Error(`Walkthrough request timed out. ${this.status() ?? "No active walkthrough."} Do not retry automatically.`);
+			}
+			if (starting && this.starting === args.id) this.starting = undefined;
+			throw error;
+		}
+		if (!client.isConnected()) throw new Error("The editor connection changed.");
+		const marker = expectEditor(reply, "WALKTHROUGH_STARTED", "WALKTHROUGH_MOVED", "WALKTHROUGH_BOUNDARY",
+			"WALKTHROUGH_STALE", "WALKTHROUGH_STATUS", "WALKTHROUGH_NO_ROOM");
+		// Both the notification and the response carry the same committed
+		// snapshot. Applying either first is safe, including after a lost event.
+		const snapshot = sync && reply.content[1]?.text ? JSON.parse(reply.content[1].text) as Snapshot : undefined;
+		if (snapshot) this.update(snapshot, ctx);
+		if (marker === "WALKTHROUGH_STALE" || (snapshot && (snapshot.revision !== this.revision ||
+			(snapshot.ended ? !!this.active : snapshot.id !== this.active?.id)))) {
+			if (starting && this.starting === args.id) this.starting = undefined;
+			throw new Error(`Walkthrough changed. ${this.status() ?? "No active walkthrough."} Do not retry automatically.`);
+		}
+		if (sync && !status && !snapshot) throw new Error("The editor did not confirm the walkthrough state.");
+		return marker;
+	}
+
+	async navigate(client: IdeClient, ctx: ExtensionContext, action: string, index?: number, command = false) {
+		if (!navigationActions.includes(action)) throw new Error("Use next, prev, jump N, dismiss, peek, status or end.");
+		if (action === "jump") {
+			if (!Number.isSafeInteger(index) || !index || index < 1) throw new Error("Specify a positive stop index for jump.");
+			if (!client.supportsInput("navigateWalkthrough", "index")) throw new Error("This editor only supports next, back and end.");
+		} else if (index !== undefined) throw new Error("Only jump takes a stop index.");
+		const result = await this.transition(client, ctx, { action, index }, command);
+		if (result === "WALKTHROUGH_BOUNDARY") return textResult("No walkthrough stop in that direction.");
+		if (result === "WALKTHROUGH_NO_ROOM") return textResult("Not enough room for the peek. The walkthrough is still active.");
+		if (action === "end") return textResult("Walkthrough ended.");
+		if (command && result === "WALKTHROUGH_MOVED" && ["next", "back", "jump"].includes(action)) {
+			const stop = this.active;
+			if (stop && this.panel && !this.answers.has(stop.index) && this.prefetch?.prioritize(stop.index)) {
+				showPosition(this.panel, stop, undefined, true);
+			}
+		}
+		if (command || action === "status" || action === "peek" || action === "dismiss") {
+			return textResult(this.status() ?? "No active walkthrough.");
+		}
+		return this.arrival();
+	}
+
+	startPrefetch(id: string, title: string, stops: Stop[], ctx: ExtensionContext, canRead: () => boolean): void {
+		if (!ctx.model || this.active?.id !== id || !this.active.noteShown) return;
+		this.stopPrefetch();
+		this.prefetch = new WalkthroughPrefetch({
+			id, title, stops, ctx, canRead, model: ctx.model, pi: this.pi, answers: this.answers,
+			onAnswer: (index, answer) => {
+				if (this.active?.id !== id) return;
+				this.answers.set(index, answer);
+				this.changed();
+				if (this.active.index === index && this.panel) showPosition(this.panel, this.active, answer);
+			},
+			onFailure: error => {
+				if (this.active?.id !== id) return;
+				this.stopPrefetch();
+				if (quotaExceeded(error)) this.pauseForQuota(ctx);
+				else ctx.ui.notify("Walkthrough prefetch stopped. Cached answers remain available. Use :PiWalkExplain to request an explanation.", "warning");
+			},
+		});
+	}
+
+	pausePrefetch(): void {
+		this.prefetch?.pause();
+	}
+
+	stopPrefetch(): void {
+		if (!this.prefetch) return;
+		this.prefetch.close();
+		this.prefetch = undefined;
+		if (this.active && this.panel) showPosition(this.panel, this.active, this.answers.get(this.active.index));
+	}
+
+	disconnect(ctx: ExtensionContext): void {
+		this.cancelStale(ctx);
+		this.reset();
+	}
+
+	reset(revision = 0): void {
+		this.revision = revision;
+		this.starting = undefined;
+		this.stopPrefetch();
+		this.cancelExplanation();
+		this.explaining = undefined;
+		this.answers.clear();
+		this.clearPanel();
 		this.active = undefined;
 		this.approval = undefined;
 		this.explanationsPaused = false;
+		this.changed();
+	}
+
+	private clearPanel(): void {
+		this.reader?.abort();
+		this.reader = undefined;
+		if (this.panel) showPosition(this.panel);
+		this.panel = undefined;
+	}
+
+	async showCached(ctx: ExtensionContext): Promise<void> {
+		const stop = this.active;
+		const answer = stop && this.answers.get(stop.index);
+		if (!stop || !answer) {
+			ctx.ui.notify("No completed explanation for this stop yet.", "info");
+			return;
+		}
+		this.reader?.abort();
+		const reader = this.reader = new AbortController();
+		try {
+			await showAnswer(ctx.ui, stop, answer, reader.signal);
+		} finally {
+			if (this.reader === reader) this.reader = undefined;
+		}
+	}
+
+	onUserInput(): void {
+		this.cancelExplanation();
+		this.clearPanel();
+		// A steered response may now be answering a question. Never abort
+		// it or save its text as the original stop explanation.
+		this.explaining = undefined;
+	}
+
+	onMessageStart({ message }: MessageStartEvent, ctx: ExtensionContext): void {
+		if (message.role === "user") return this.onUserInput();
+		const run = this.explaining;
+		if (!run?.requestId || message.role !== "custom" || message.customType !== "pi-ide.walkthrough-explain") return;
+		if ((message.details as { requestId?: string } | undefined)?.requestId !== run.requestId) return;
+		run.signal = ctx.signal;
+		// The cursor may already have moved during before_agent_start.
+		this.cancelStale(ctx, this.active);
+	}
+
+	private cancelStale(ctx: ExtensionContext, destination?: ActiveStop): void {
+		const run = this.explaining;
+		if (!run?.signal || run.signal.aborted || run.superseded) return;
+		if (run.id === destination?.id && run.index === destination.index) return;
+		// abort() targets the whole agent. Verify the exact live run as
+		// well as the originating request ID before cancelling anything.
+		if (ctx.signal !== run.signal || ctx.isIdle() || ctx.hasPendingMessages()) return;
+		run.superseded = true;
+		ctx.abort();
+	}
+
+	// Keep editor movement out of Pi's steering queue. Only the latest visit
+	// can request a turn, and both the dwell time and agent idleness must hold.
+	cancelExplanation(): void {
+		clearTimeout(this.settleTimer);
+		this.settleTimer = undefined;
+		this.waiting = undefined;
+	}
+
+	private schedule(stop: ActiveStop, ctx: ExtensionContext, explicit: boolean): void {
+		this.cancelExplanation();
+		if (this.explanationsPaused || (!explicit && this.answers.has(stop.index))) return;
+		if (this.explaining?.id === stop.id && this.explaining.index === stop.index && !this.explaining.superseded) return;
+		this.waiting = { stop, explicit };
+		if (explicit) {
+			this.flushExplanation(ctx);
+		} else {
+			this.settleTimer = setTimeout(() => {
+				this.settleTimer = undefined;
+				this.flushExplanation(ctx);
+			}, 750);
+		}
+	}
+
+	// An editor can request another explanation, not supply a prompt or location.
+	explain(params: unknown, ctx: ExtensionContext): void {
+		const request = params as { id?: unknown; index?: unknown; revision?: number } | null;
+		if (!this.active || request?.id !== this.active.id || request.index !== this.active.index) return;
+		if (request.revision !== undefined && request.revision !== this.revision) return;
+		if (this.explanationsPaused && ctx.hasUI) {
+			ctx.ui.notify("Usage limit reached. Send a successful prompt in Pi before requesting another explanation.", "warning");
+		}
+		this.schedule(this.active, ctx, true);
+	}
+
+	private flushExplanation(ctx: ExtensionContext): void {
+		if (!this.waiting || this.settleTimer || !ctx.isIdle() || ctx.hasPendingMessages()) return;
+		const { stop, explicit } = this.waiting;
+		this.waiting = undefined;
+		if (stop !== this.active || (!explicit && this.answers.has(stop.index))) return;
+		if (!explicit && stop.noteShown && this.prefetch?.id === stop.id && this.prefetch.prioritize(stop.index)) {
+			if (this.panel) showPosition(this.panel, stop, undefined, true);
+			return;
+		}
+		this.pausePrefetch();
+		const requestId = explicit ? undefined : randomUUID();
+		this.explaining = { id: stop.id, index: stop.index, requestId };
+		if (explicit) this.clearPanel();
+		this.pi.sendMessage({
+			customType: "pi-ide.walkthrough-explain", display: false,
+			details: { walkthroughId: stop.id, index: stop.index, requestId },
+			content: `Explain stop ${stop.index}/${stop.total} at ${JSON.stringify(target(stop))}: what the code does and why it matters here. Stay on this target even if the editor moves. Then wait for the user. Do not advance.`,
+		}, { triggerTurn: true });
+	}
+
+	onAgentSettled(aborted: boolean, ctx: ExtensionContext): void {
+		const run = this.explaining;
+		this.explaining = undefined;
+		if (!aborted && run?.answer && !run.superseded && run.id === this.active?.id) {
+			this.answers.set(run.index, run.answer);
+			this.changed();
+		}
+		// Escape cancels pending work too. Our own cancellation must preserve
+		// the timer (or the already settled destination) for the new visit.
+		if (aborted && !run?.superseded) {
+			this.cancelExplanation();
+			this.stopPrefetch();
+			return;
+		}
+		this.flushExplanation(ctx);
+		if (!this.explaining && ctx.isIdle() && !ctx.hasPendingMessages()) this.prefetch?.resume();
 	}
 
 	// Use the completed run, not individual streaming updates or rendered error text.
@@ -111,16 +387,28 @@ export class Walkthrough {
 		const reply = messages.findLast((m) => m.role === "assistant");
 		if (reply?.role !== "assistant") return;
 		const userTurn = messages.some((m) => m.role === "user");
+		const run = this.explaining;
+		if (run) {
+			run.signal = undefined;
+			run.answer = reply.stopReason === "stop" && !run.superseded
+				? reply.content.filter(block => block.type === "text").map(block => block.text).join("\n\n").trim()
+				: undefined;
+		}
 		if (this.explanationsPaused) {
 			if (userTurn && reply.stopReason === "stop") this.explanationsPaused = false;
 			return;
 		}
-		if (reply.stopReason !== "error" ||
-			!/(?:\busage limit (?:has been )?reached\b|\busage_limit_reached\b|\binsufficient_quota\b|\bexceeded your current quota\b)/i.test(reply.errorMessage ?? "")) return;
+		if (reply.stopReason !== "error" || !quotaExceeded(reply.errorMessage)) return;
 		const explanation = messages.findLast((m) => m.role === "custom" && m.customType === "pi-ide.walkthrough-explain");
 		if (explanation?.role === "custom") {
 			if ((explanation.details as { walkthroughId?: string } | undefined)?.walkthroughId !== this.active.id) return;
 		} else if (!userTurn) return;
+		this.pauseForQuota(ctx);
+	}
+
+	private pauseForQuota(ctx: ExtensionContext): void {
+		this.stopPrefetch();
+		this.cancelExplanation();
 		this.explanationsPaused = true;
 		if (ctx.hasUI) ctx.ui.notify("Usage limit reached. Walkthrough notes and navigation still work. Automatic explanations will resume after your next successful prompt.", "warning");
 	}
@@ -135,36 +423,79 @@ export class Walkthrough {
 		return this.approval !== undefined && this.approval.id === this.active?.id && this.approval.paths.has(path);
 	}
 
-	update(params: unknown): void {
+	// Even legacy editor events must belong to a tour initiated by Pi.
+	onNotification(params: unknown, ctx: ExtensionContext): void {
+		const id = (params as Snapshot | null)?.id;
+		if (!id || (id !== this.starting && id !== this.active?.id)) return;
+		this.update(params, ctx);
+	}
+
+	update(params: unknown, ctx: ExtensionContext): void {
 		if (!params || typeof params !== "object") return;
-		const value = params as Partial<ActiveStop> & { ended?: boolean; origin?: "editor" | "pi" };
+		const value = params as Snapshot;
 		if (typeof value.id !== "string") return;
+		if (value.revision !== undefined) {
+			if (!Number.isSafeInteger(value.revision) || value.revision <= this.revision) return;
+			if (value.id !== this.active?.id && value.id !== this.starting) return;
+		} else if (this.revision) return;
 		if (value.ended) {
-			if (this.active?.id === value.id) this.reset();
-			else if (this.approval?.id === value.id) this.approval = undefined;
+			if (this.active?.id === value.id || (value.revision && this.starting === value.id)) {
+				this.cancelStale(ctx);
+				this.reset(value.revision);
+			} else if (this.approval?.id === value.id) this.approval = undefined;
 			return;
 		}
 		if (typeof value.title !== "string" || typeof value.path !== "string" || typeof value.note !== "string" ||
 			typeof value.index !== "number" || typeof value.total !== "number" || typeof value.line !== "number") return;
+		if (value.revision) this.revision = value.revision;
+		if (this.starting === value.id) this.starting = undefined;
+		if (value.change === "visibility" && this.active?.id === value.id && this.active.index === value.index) {
+			this.active.peekVisible = value.peekVisible;
+			this.active.revision = value.revision;
+			if (!value.peekVisible) this.clearPanel();
+			else if (ctx.hasUI) {
+				this.panel = ctx.ui;
+				showPosition(ctx.ui, this.active, this.answers.get(value.index));
+			}
+			this.changed();
+			return;
+		}
+		this.reader?.abort();
 		if (this.active?.id !== value.id) {
+			this.stopPrefetch();
+			this.answers.clear();
 			this.explanationsPaused = false;
 			if (this.approval?.id !== value.id) this.approval = undefined;
 		}
-		const stop = this.active = value as ActiveStop;
-		const note = `${stop.title} (${stop.index}/${stop.total}) · ${target(stop)}\n${stop.note}`;
-		// Re-iterate every stop so the transcript keeps its order, even after jumps.
-		this.pi.sendMessage({
-			customType: "pi-ide.walkthrough-note", display: true,
-			content: note,
-			details: { editorNoteShown: stop.noteShown },
-		}, { triggerTurn: false, deliverAs: "steer" });
-		if (this.explanationsPaused) return;
-		// Notifications may arrive after a tool reply or during a different RPC.
-		if (value.origin === "editor" || (value.origin === undefined && this.pending === 0)) {
+		// Visibility updates mutate the current view, never the logged arrival or the RPC snapshot.
+		const stop = this.active = { ...value } as ActiveStop;
+		this.changed();
+		this.cancelStale(ctx, stop);
+		this.prefetch?.prioritize(undefined);
+		// Session-only entries preserve every visit without filling chat or
+		// feeding intermediate notes to a model that is still working.
+		if (stop.noteShown) {
+			this.pi.appendEntry("pi-ide.walkthrough-note", stop);
+		} else {
 			this.pi.sendMessage({
-				customType: "pi-ide.walkthrough-explain", display: false, details: { walkthroughId: stop.id },
-				content: "Explain this stop now: what the code does and why it matters here. Then wait for the user. Do not advance.",
-			}, { triggerTurn: true, deliverAs: "steer" });
+				customType: "pi-ide.walkthrough-note", display: true,
+				content: `${stop.title} (${stop.index}/${stop.total}) · ${target(stop)}\n${stop.note}`,
+				details: { editorNoteShown: false },
+			}, { triggerTurn: false });
+		}
+		// Notifications may arrive after a tool reply or during a different RPC.
+		const editor = value.origin === "editor" || (value.origin === undefined && this.pending === 0);
+		const cached = this.answers.get(stop.index);
+		if (ctx.hasUI && (stop.noteShown || cached)) {
+			this.panel = ctx.ui;
+			showPosition(ctx.ui, stop, cached);
+		} else {
+			this.clearPanel();
+		}
+		if (editor) {
+			this.schedule(stop, ctx, false);
+		} else {
+			this.cancelExplanation();
 		}
 	}
 
@@ -172,7 +503,16 @@ export class Walkthrough {
 		// The first notification may arrive before or after the start acknowledgement.
 		const stop = this.active;
 		let heading = stop ? `Stop ${stop.index}/${stop.total} · ${target(stop)}` : "Walkthrough stop reached";
-		if (first && stop?.id !== first.id) {
+		if (!first && stop && this.prefetch && this.panel && this.answers.has(stop.index)) {
+			return textResult(`${heading}\nThe full cached explanation is displayed in Pi. Acknowledge the move briefly without repeating it, then wait.`);
+		}
+		this.explaining = first ? { id: first.id, index: 1 } : stop && { id: stop.id, index: stop.index };
+		// An editor jump can beat the tool acknowledgement. Do not explain
+		// the same destination again when this Pi response finishes.
+		if (this.waiting && this.waiting.stop.id === this.explaining?.id && this.waiting.stop.index === this.explaining.index) {
+			this.cancelExplanation();
+		}
+		if (first && (stop?.id !== first.id || stop.index !== 1)) {
 			heading = `Stop 1/${first.total} · ${target(first.stop)}\n${first.stop.note}`;
 		}
 		return textResult(`${heading}\nExplain this stop now: what the code does and why it matters here. Then wait for the user. Do not advance.`);
@@ -180,7 +520,8 @@ export class Walkthrough {
 
 	context(): string | null {
 		if (!this.active) return null;
-		return `<ide_walkthrough>\nUse navigate_walkthrough only for user-requested movement or ending the tour. Jump by index only on explicit request. Never silently skip an unreachable stop. It reveals the stop itself. Do not call reveal_file to advance or repeat it. Questions do not move the tour.\nStops may be reached out of order when the user jumps in the editor. Explain the current stop and do not treat an unvisited earlier stop as a mistake.\n${JSON.stringify(this.active).replaceAll("<", "\\u003c")}\n</ide_walkthrough>`;
+		const previousExplanation = this.explaining ? undefined : this.answers.get(this.active.index);
+		return `<ide_walkthrough>\nUse navigate_walkthrough only for user-requested movement, peek visibility, status or ending the tour. Unrelated questions are not walkthrough requests. Jump by index only on explicit request. Never silently skip an unreachable stop. It reveals the stop itself. Do not call reveal_file to advance or repeat it. Questions do not move the tour.\nStops may be reached out of order when the user jumps in the editor. Do not treat an unvisited earlier stop as a mistake. This is live position data, not a request to explain a new stop or change the subject.\n${JSON.stringify({ ...this.active, previousExplanation }).replaceAll("<", "\\u003c")}\n</ide_walkthrough>`;
 	}
 }
 
@@ -260,40 +601,41 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 			const stops = input.stops.map((stop) => ({ ...location(stop, ctx.cwd), note: walkText(stop.note, 1000, "a stop note") }));
 			const preferences = navigationSettings(ctx.cwd);
 			const preview = stops.map((stop, index) => `${index + 1}. ${target(stop, ctx.cwd)}`).join("\n");
-			const body = `Allow reveals anywhere in these files while this walkthrough is active?\n\n${preview}`;
-			if (!await permitted(ctx, preferences.auto, `Start walkthrough: ${title}?`, body, signal)) {
+			const model = ctx.model;
+			const prefetch = preferences.prefetch && preferences.editorNotes && stops.length > 1 && ctx.hasUI
+				&& model && typeof ctx.modelRegistry?.streamSimple === "function";
+			const readApproved = prefetch && pi.getActiveTools().includes("read");
+			const disclosure = prefetch
+				? `\nPrefetch explanations for ${stops.length - 1} more stops with ${model.provider}/${model.id} (two at a time, including unvisited stops)? Extra model requests use quota. Cancelled work may restart. The model receives the title and nearby notes.`
+					+ (readApproved ? " Include up to 25 lines of saved source near each stop in this workspace." : "")
+				: "";
+			const body = `Allow reveals anywhere in these files while this walkthrough is active?${disclosure}\n\n${preview}`;
+			if (!await permitted(ctx, preferences.auto && !prefetch, `Start walkthrough: ${title}?`, body, signal)) {
 				return textResult("Walkthrough declined. Do not retry unless the user asks.");
 			}
 			if (currentClient() !== client) throw new Error("The editor connection changed before the walkthrough.");
 			const id = randomUUID();
-			const started = await walkthrough.request(() => client.callTool("startWalkthrough", {
-				id, title, stops, show_notes: preferences.editorNotes,
-			}, MAX_EDITOR_TIMEOUT_MS));
-			expectEditor(started, "WALKTHROUGH_STARTED");
+			await walkthrough.transition(client, ctx, { id, title, stops, show_notes: preferences.editorNotes });
+			if (currentClient() !== client) throw new Error("The editor connection changed.");
 			if (!preferences.auto && currentClient() === client) walkthrough.approve(id, stops);
+			if (prefetch && currentClient() === client && ctx.model?.id === model.id && ctx.model.provider === model.provider) {
+				walkthrough.startPrefetch(id, title, stops, ctx, () => Boolean(readApproved && currentClient() === client && pi.getActiveTools().includes("read")));
+			}
 			return walkthrough.arrival({ id, stop: stops[0], total: stops.length });
 		},
 	});
 	pi.registerTool({
 		name: "navigate_walkthrough", label: "navigate walkthrough",
-		description: "Next, back, jump to an explicitly requested stop number, or end the active walkthrough. Only move on user request. Do not automatically skip invalid stops.",
+		description: "On user request: next, back, jump to a numbered stop, dismiss or reopen (peek) the overlay, check status, or end the tour. Dismiss does not end. Do not retry stale moves or skip invalid stops.",
 		parameters: objectSchema({
-			action: { type: "string", enum: ["next", "back", "end", "jump"] },
+			action: { type: "string", enum: navigationActions },
 			index: { ...positive, description: "1-based stop number. Required only for jump." },
 		}, ["action"]),
-		async execute(_id, params, signal) {
+		async execute(_id, params, signal, _update, ctx) {
 			const client = requireTool(currentClient, "navigateWalkthrough");
 			const { action, index } = params as { action: string; index?: number };
-			if (action === "jump") {
-				if (!Number.isSafeInteger(index) || !index || index < 1) throw new Error("Specify a positive stop index for jump.");
-				if (!client.supportsInput("navigateWalkthrough", "index")) throw new Error("This editor only supports next, back and end.");
-			} else if (index !== undefined) throw new Error("Only jump takes a stop index.");
 			signal?.throwIfAborted();
-			const moved = await walkthrough.request(() => client.callTool("navigateWalkthrough", { action, index }, MAX_EDITOR_TIMEOUT_MS));
-			const result = expectEditor(moved, "WALKTHROUGH_MOVED", "WALKTHROUGH_BOUNDARY");
-			if (result === "WALKTHROUGH_BOUNDARY") return textResult("No walkthrough stop in that direction.");
-			if (action === "end") return textResult("Walkthrough ended.");
-			return walkthrough.arrival();
+			return walkthrough.navigate(client, ctx, action, index);
 		},
 	});
 }

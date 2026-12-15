@@ -16,7 +16,7 @@ Here are a few ways to use them:
 | --- | --- |
 | “Keep my changes in the draft, but simplify the last function.” | Pi reads the live proposal and revises the same diff tab, checking the draft revision first. |
 | “Show me where this error originates.” | Pi can reveal a file, line and column after your approval. |
-| “Walk me through the request path, one step at a time.” | You control the pace from Pi or Neovim. Each visited stop stays in the transcript. |
+| “Walk me through the request path, one step at a time.” | You control the pace from Pi or Neovim. Each visited stop stays in the session log. |
 | “Why does my unsaved change fail?” | Pi can read the loaded buffer without saving it or confusing it with the file on disk. |
 | “Find the callers of this function, then propose a rename.” | Pi queries your editor's language server and presents supported single-file edits for review. |
 
@@ -25,6 +25,8 @@ Pi uses its own discovery directory and authorization header, so you do not need
 The optional extensions do not change the original `openDiff` protocol.
 
 ## Install
+
+Use Pi 1.2.0 or later so walkthrough notes never interrupt an active response.
 
 ```bash
 pi install npm:@ldelossa/pi-ide
@@ -130,11 +132,44 @@ While the model prepares a walkthrough, the tool row shows the title and the sto
 Pi waits for the complete list before asking for approval so you can see every location.
 Starting a walkthrough opens the first stop and prompts Pi to explain the code there immediately.
 Ask Pi to go next, back, or directly to a numbered stop.
-Neovim also offers `:PiWalkNext`, `:PiWalkPrev`, `:PiWalkJump 4` and `:PiWalkEnd`.
+Only Pi can create or replace a tour.
+Neovim owns the committed stop and peek visibility.
+The IDE status line in Pi shows progress, visibility when available and the number of cached answers.
+
+| Action | Neovim | Pi command |
+|---|---|---|
+| Move | `:PiWalkNext`, `:PiWalkPrev` | `/ide-walk next`, `/ide-walk prev` |
+| Jump | `:PiWalkJump 4` | `/ide-walk jump 4` |
+| Hide | `q` or `:PiWalkDismiss` | `/ide-walk dismiss` |
+| Reopen | `:PiWalkPeek` | `/ide-walk peek` |
+| End | `Q` or `:PiWalkEnd` | `/ide-walk end` |
+| Inspect | Peek header | `/ide-walk status` |
+
+These Pi commands send editor requests without starting an agent turn.
+You can also request the same actions in chat.
+Hiding the peek preserves the stop, permission, cache and background work.
+Ending the tour releases all four without disconnecting the IDE or erasing chat history.
+
 An unavailable stop does not advance the tour. Ask for a specific stop to skip it.
 Questions and standalone reveals do not advance the tour.
 A reveal dismisses the peek until you reopen it or move to another stop.
-Pi records every visit in order, including revisits, and requests an explanation after editor-initiated jumps.
+Editor jumps update the source and note immediately.
+Pi logs every visit in order, including revisits.
+When the editor shows the note, Pi records it as a session entry instead of repeating it in chat.
+When the editor cannot show it, Pi displays the note in chat.
+
+After you stay on a new stop for 750 ms, Pi explains it.
+Moving away cancels a running automatic explanation if Pi can verify its identity and no user work is queued.
+Pi may show “Operation aborted” and leave any already streamed text visible.
+Questions and explicit explanation requests are not interrupted.
+Pi keeps only the latest pending destination, and sending a question cancels that pending explanation.
+
+Returning to a stop in the editor shows its completed answer above the Pi prompt without another model call.
+The panel uses the available rows, leaving room for chat and the prompt.
+Use `/ide-answer` in Pi to read the full cached answer (`j`/`k` to scroll, `q` to close).
+Ask a question in chat to follow up, or run `:PiWalkExplain` in Neovim to request a fresh answer.
+The cache belongs to the active walkthrough and clears when it ends, is replaced or disconnects.
+
 If the provider reports an exhausted usage quota, Pi pauses automatic explanations for the current walkthrough.
 You can still navigate and read the original notes.
 Automatic explanations resume after your next successful prompt or when you start a new walkthrough.
@@ -145,7 +180,8 @@ Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`
 {
   "pi-ide": {
     "revealFile": "ask",
-    "walkthroughNotes": "chat"
+    "walkthroughNotes": "chat",
+    "walkthroughPrefetch": 0
   }
 }
 ```
@@ -156,13 +192,24 @@ Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`
   Ending or replacing the tour or disconnecting the editor clears that approval.
   `auto` allows navigation without asking.
   A repo cannot opt its users into auto.
-- `walkthroughNotes`: `chat` displays the notes in Pi. `editor` also opens a
+- `walkthroughNotes`: `chat` displays the notes in Pi. `editor` opens a
   peek overlay in Neovim: a stop list on the right and the current note on the
   left, pushing the code down.
   Move with `j`/`k` or the arrow keys in the list to jump immediately.
-  Use `Ctrl-u`/`Ctrl-d` to scroll the note from the list, `<leader>l` to switch panes and `q` to dismiss.
+  Use `Ctrl-u` and `Ctrl-d` to scroll the note from the list, `<leader>l` to switch panes and `q` to dismiss.
+  Use `Ctrl-w k` to explore the source and `Ctrl-w p` to return without dismissing.
+  Scrolling the anchor out of view hides the peek, not the walkthrough.
   `:PiWalkPeek` reopens the current stop.
   If the editor lacks room, the note remains in Pi.
+- `walkthroughPrefetch` (experimental): set to `2` with `walkthroughNotes: "editor"` to prepare explanations for the entire tour, two at a time.
+  The default `0` generates explanations only on demand.
+  Prefetch always asks for confirmation, even with automatic reveals.
+  It spends model quota on unvisited stops and can restart cancelled requests.
+  After the first answer, background requests use the selected model, the tour title, nearby notes and, if approved and the read tool is enabled, up to 25 lines of saved source from the listed workspace file.
+  They do not run tools or receive your conversation or unsaved changes.
+  A settled jump takes priority over the normal order.
+  Chat pauses background work, and ending the tour, changing models or disconnecting stops it.
+  A provider failure stops prefetch for the tour without removing completed answers.
 
 `read_editor_buffer` reads an already-loaded ordinary Neovim buffer, including
 unsaved text, on demand.
@@ -387,8 +434,8 @@ input positions use 1-based lines and UTF-8 byte columns.
   and `note`), and `show_notes`. Opens stop one and returns `WALKTHROUGH_STARTED`.
 - `navigateWalkthrough`: `action` of `next`, `back`, or `end`.
   Editors advertising the `index` input also support `jump` with an explicit 1-based stop number.
-  Returns
-  `WALKTHROUGH_MOVED` or `WALKTHROUGH_BOUNDARY`. Editors also offer local controls.
+  Returns `WALKTHROUGH_MOVED` or `WALKTHROUGH_BOUNDARY`.
+  Editors supporting revision checks also offer `peek`, `dismiss` and read-only `status`.
 - `readEditorBuffer`: `path`, optional 1-based `offset` and `limit`. Returns
   a JSON text item with `path`, `modified`, `revision`, `offset`, `totalLines`,
   `text`, and optional `nextOffset` and `clippedLine`. Only reads loaded normal buffers.
@@ -416,8 +463,28 @@ It reports `id`, `title`, 1-based `index`, `total`, the stop's location and note
 and whether the note was actually shown (`noteShown`).
 Editors can include `origin` (`pi` for a tool request or `editor` for local movement) to distinguish a delayed acknowledgement from a jump that needs a new explanation.
 For earlier editors Pi uses the timing of the navigation request.
-Ending sends
-`{ id, ended: true }`. A disconnect clears the tour.
+An editor can send `walkthrough_explain` with `{ id, index, revision? }` to request a fresh explanation without recording another visit.
+Pi checks the supplied fields against the active stop and supplies the prompt itself.
+Ending sends `{ id, ended: true }`.
+A disconnect clears the tour.
+
+#### Synchronized walkthroughs
+
+When both walkthrough tools advertise `expectedRevision`, Pi opts in by sending the current connection revision on start (initially zero).
+Subsequent mutations include the tour ID and expected revision.
+Model actions use the revision in the model's context; slash commands use the live revision.
+Neovim increments this counter on each committed visit, visibility transition and end, including across replacements.
+It returns the same snapshot in `walkthrough_changed` and as a JSON-encoded second text item after the RPC marker.
+The snapshot adds `revision`, `change` (`visit`, `visibility` or `end`) and `peekVisible`.
+A visibility change does not create another visit, repeat a note or trigger a model turn.
+Focus changes remain local to Neovim.
+
+Pi ignores duplicate or older snapshots and never accepts an editor-created tour.
+A stale request returns `WALKTHROUGH_STALE` with the latest owner snapshot, without applying the action.
+A read-only `status` request returns `WALKTHROUGH_STATUS` and the latest snapshot if one exists.
+On timeout Pi requests status once rather than replaying the mutation.
+`WALKTHROUGH_NO_ROOM` leaves the tour active.
+Older integrations keep their original marker-only replies and local peek controls.
 
 The `selection_changed` notification may additionally carry `modified` for an
 ordinary buffer or send `{ cleared: true }` when no file is active.

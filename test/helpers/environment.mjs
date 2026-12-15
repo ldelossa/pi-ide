@@ -119,6 +119,7 @@ async function setup(t, pluginDir, settings, { piArgs = [], editorOnly = false }
 			pi.stdin.write(JSON.stringify({ type: "extension_ui_response", id: dialog.id, ...(method === "confirm" ? { confirmed: value } : { value }) }) + "\n");
 		};
 		answer.options = dialog.options;
+		answer.message = dialog.message;
 		return answer;
 	};
 	const write = (path, content) => ({ tool: "write", args: { path, content } });
@@ -137,13 +138,17 @@ async function setup(t, pluginDir, settings, { piArgs = [], editorOnly = false }
 		assert.equal(response.success, true);
 		return response.data.messages;
 	}
-	async function neovimTurn(lua, reply = ack) {
-		const start = records.length;
-		replies.push(reply);
+	async function neovimTurn(lua, reply = ack, ...following) {
+		let start = records.length;
+		replies.push(reply, ...following);
 		await runLua(lua);
-		await waitFor((r) => r.type === "agent_settled", start);
+		for (let i = 0; i <= following.length; i++) {
+			const settled = await waitFor((r) => r.type === "agent_settled", start);
+			start = records.indexOf(settled, start) + 1;
+		}
+		if (model.error) throw model.error;
 	}
-	return { workspace, lockDir, remote, runLua, prompt, notification, takeDialog, write, edit, toolResult, messages, pi, requests, command, neovimTurn };
+	return { workspace, lockDir, remote, runLua, prompt, notification, takeDialog, write, edit, toolResult, messages, pi, requests, command, neovimTurn, background: model.background };
 }
 
 const tabs = "#vim.api.nvim_list_tabpages()";

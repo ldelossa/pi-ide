@@ -55,6 +55,7 @@
       "type": "object", "additionalProperties": false, "required": ["id", "title", "show_notes", "stops"],
       "properties": {
         "id": { "type": "string" }, "title": { "type": "string" }, "show_notes": { "type": "boolean" },
+        "expectedRevision": { "type": "integer", "minimum": 0 },
         "stops": {
           "type": "array", "minItems": 1, "maxItems": 100,
           "items": {
@@ -69,7 +70,11 @@
     },
     "navigateWalkthrough": {
       "type": "object", "additionalProperties": false, "required": ["action"],
-      "properties": { "action": { "type": "string", "enum": ["next", "back", "end", "jump"] }, "index": { "type": "integer", "minimum": 1 } }
+      "properties": {
+        "action": { "type": "string", "enum": ["next", "back", "end", "jump", "peek", "dismiss", "status"] },
+        "index": { "type": "integer", "minimum": 1 }, "id": { "type": "string" },
+        "expectedRevision": { "type": "integer", "minimum": 0 }
+      }
     },
     "readEditorBuffer": {
       "type": "object", "additionalProperties": false, "required": ["path"],

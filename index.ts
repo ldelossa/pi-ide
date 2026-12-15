@@ -78,25 +78,25 @@ const reviews = new Reviews(renderWidget);
 let walkthrough: Walkthrough | undefined;
 let syncTools: ReturnType<typeof createToolExposure>;
 
-function disconnectFromIde(): void {
+function disconnectFromIde(ctx: ExtensionContext): void {
 	clearStickyLockfile();
-	closeConnection();
+	closeConnection(ctx);
 	syncTools(null);
 }
 
-function closeConnection(): void {
+function closeConnection(ctx: ExtensionContext): void {
 	const old = client;
 	client = null;
 	if (old) {
 		reviews.disconnect(old);
 		old.close();
 	}
-	resetState();
+	resetState(ctx);
 	renderWidget();
 }
 
-function resetState(): void {
-	walkthrough?.reset();
+function resetState(ctx: ExtensionContext): void {
+	walkthrough?.disconnect(ctx);
 	state = { filePath: null, cursorLine: null, selection: null };
 }
 
@@ -115,6 +115,8 @@ function renderWidget(): void {
 	} else {
 		body = ideName;
 	}
+	const status = walkthrough?.status();
+	if (status) body += " · " + status;
 	const pending = reviews.size;
 	ui.setWidget(WIDGET_KEY, [pending ? `${body} · ${pending} IDE review${pending === 1 ? "" : "s"}` : body]);
 }
@@ -251,7 +253,9 @@ async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext): Pro
 		if (method === "review_resolved") {
 			reviews.onNotification(next, params);
 		} else if (method === "walkthrough_changed") {
-			if (client === next) walkthrough?.update(params);
+			if (client === next) walkthrough?.onNotification(params, ctx);
+		} else if (method === "walkthrough_explain") {
+			if (client === next) walkthrough?.explain(params, ctx);
 		} else {
 			onNotification(method, params);
 		}
@@ -261,7 +265,7 @@ async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext): Pro
 			client = null;
 			reviews.disconnect(next);
 			syncTools(null);
-			resetState();
+			resetState(ctx);
 			renderWidget();
 			ui?.notify("IDE disconnected; pending reviews were cancelled", "warning");
 		}
@@ -325,7 +329,7 @@ async function autoConnect(ctx: ExtensionContext, options: { preferSticky: boole
 }
 
 export default function (pi: ExtensionAPI) {
-	walkthrough = new Walkthrough(pi);
+	walkthrough = new Walkthrough(pi, renderWidget);
 	registerReviewTools(pi, reviews, () => client);
 	registerNavigationTools(pi, () => client, walkthrough);
 	registerEditorBufferTool(pi, () => client);
@@ -352,7 +356,7 @@ export default function (pi: ExtensionAPI) {
 
 			if (wasConnected) {
 				if (pick.kind === "none") {
-					disconnectFromIde();
+					disconnectFromIde(ctx);
 					ctx.ui.notify(`Disconnected from ${currentLockfile!.ideName}`, "warning");
 					return;
 				}
@@ -360,12 +364,12 @@ export default function (pi: ExtensionAPI) {
 					pick.lockfile.port === currentLockfile!.port &&
 					pick.lockfile.pid === currentLockfile!.pid;
 				if (same) {
-					disconnectFromIde();
+					disconnectFromIde(ctx);
 					ctx.ui.notify(`Disconnected from ${currentLockfile!.ideName}`, "warning");
 					return;
 				}
 				// Switch to a different IDE
-				disconnectFromIde();
+				disconnectFromIde(ctx);
 			}
 
 			if (pick.kind === "none") {
@@ -377,9 +381,35 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("agent_end", (event, ctx) => walkthrough?.onAgentEnd(event, ctx));
+	pi.registerCommand("ide-walk", {
+		description: "Control the active walkthrough: next, prev, jump N, dismiss, peek, status or end.",
+		async handler(args, ctx) {
+			const [action, index, ...extra] = args.trim().split(/\s+/);
+			try {
+				if (!client?.isConnected() || !walkthrough) throw new Error("No editor is connected.");
+				if (extra.length || (index && !/^\d+$/.test(index))) throw new Error("Usage: /ide-walk jump N");
+				const result = await walkthrough.navigate(client, ctx, action === "prev" ? "back" : action || "status",
+					index === undefined ? undefined : Number(index), true);
+				ctx.ui.notify(result.content[0].text, "info");
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
+			}
+		},
+	});
 
+	pi.registerCommand("ide-answer", {
+		description: "Read the complete cached walkthrough explanation without a model request.",
+		async handler(_args, ctx) { await walkthrough?.showCached(ctx); },
+	});
+
+	pi.on("input", () => walkthrough?.onUserInput());
+	pi.on("message_start", (event, ctx) => walkthrough?.onMessageStart(event, ctx));
+	pi.on("agent_end", (event, ctx) => walkthrough?.onAgentEnd(event, ctx));
+	pi.on("agent_settled", (event, ctx) => walkthrough?.onAgentSettled(event.aborted, ctx));
+
+	pi.on("model_select", () => walkthrough?.stopPrefetch());
 	pi.on("before_agent_start", async (event) => {
+		walkthrough?.pausePrefetch();
 		const guidance = presentationGuidance(editorCapabilities(client, pi.getActiveTools()));
 		if (guidance) return { systemPrompt: event.systemPrompt + "\n\n" + guidance };
 	});
@@ -401,6 +431,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		const editor = renderEditorBlock();
 		if (editor) blocks.push(editor);
+		walkthrough?.capture(client);
 		const activeStop = walkthrough?.context();
 		if (activeStop) blocks.push(activeStop);
 		const pending = await reviews.context(latestUser?.timestamp);
@@ -422,8 +453,8 @@ export default function (pi: ExtensionAPI) {
 		};
 	});
 
-	pi.on("session_shutdown", () => {
-		closeConnection();
+	pi.on("session_shutdown", (_event, ctx) => {
+		closeConnection(ctx);
 		reviews.resetConversation();
 	});
 }

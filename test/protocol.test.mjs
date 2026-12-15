@@ -96,7 +96,9 @@ test("reference Neovim advertises the contract and exchanges conforming results 
 	assert.equal((await call("readEditorBuffer", { path })).text, source);
 	await call("startWalkthrough", { id: "tour", title: "Example", show_notes: false, stops: [{ path, line: 1, note: "First" }] });
 	assert.deepEqual(await call("navigateWalkthrough", { action: "next" }), ["WALKTHROUGH_BOUNDARY"]);
+	await runLua("vim.cmd.PiWalkExplain()");
 	await call("navigateWalkthrough", { action: "end" });
+	assert.deepEqual(events.filter(e => e.method === "walkthrough_explain").map(e => e.params), [{ id: "tour", index: 1 }]);
 	const fixture = fileURLToPath(new URL("./lsp-fixture.mjs", import.meta.url));
 	await runLua(`vim.lsp.start({name='contract', cmd=${luaVal([process.execPath, fixture])}, root_dir=vim.uv.cwd()}); assert(vim.wait(4000,function() return #vim.lsp.get_clients({bufnr=0}) == 1 end))`);
 	const servers = await call("lspRequest", { path, operation: "servers" });

@@ -30,7 +30,7 @@ async function peekFixture(t) {
 			local c = api.nvim_win_get_config(w)
 			if c.relative ~= '' then
 				data[c.col == 0 and 'note' or 'list'] = {
-					id = w, bar = vim.wo[w].winbar, height = c.height, row = api.nvim_win_get_position(w)[1] + 1,
+					id = w, bar = vim.wo[w].winbar, height = c.height + 1, row = api.nvim_win_get_position(w)[1] + 1,
 					width = c.width, relative = c.relative, top = vim.fn.getwininfo(w)[1].topline,
 					hl = vim.wo[w].winhl, cursor = api.nvim_win_get_cursor(w)[1],
 				}
@@ -50,6 +50,7 @@ async function peekFixture(t) {
 		data.header = screen(data.row + 1)
 		data.first = screen(data.row + 2)
 		data.second = screen(data.row + 3)
+		data.footer = screen(data.row + data.note.height)
 		data.after = screen(data.row + data.note.height + 1)
 		for _, name in ipairs({'pi-ide-peek','pi-ide-peek-hl'}) do
 			local marks = api.nvim_buf_get_extmarks(buf, api.nvim_get_namespaces()[name], 0, -1, {details=true})
@@ -87,7 +88,8 @@ test("peek grid stays below nearby stops and tracks real resize while the list h
 	await start([{ line: 37 }, { line: 39 }, { line: 40 }]);
 	const first = await snapshot();
 	inline(first, 37);
-	assert.equal(first.note.height, 25);
+	assert.equal(first.note.height, 21);
+	assert.match(first.footer, /j\/k Move.*Note.*Scroll.*q Hide.*Q End/);
 	assert.match(first.header, /Stop 1\/3 .*source.c:37 +RX \(3\)/);
 	assert.match(first.second, /2\. source.c:39/);
 	assert.match(first.note.hl, /Normal:NormalFloat/);
@@ -97,11 +99,11 @@ test("peek grid stays below nearby stops and tracks real resize while the list h
 	assert.equal(next.focus, next.list.id);
 	assert.match(next.header, /Stop 2\/3 .*source.c:39/);
 	await runLua("vim.o.columns = 86; vim.o.lines = 30");
-	const small = await settled((s) => s.note?.relative === "editor" && s.note.height < 25);
+	const small = await settled((s) => s.note?.relative === "editor" && s.note.height < 21);
 	inline(small, 39);
 	assert.equal(small.note.width + small.list.width, 86);
 	await runLua("vim.o.columns = 120; vim.o.lines = 40");
-	inline(await settled((s) => s.note?.relative === "win" && s.note.height === 25), 39);
+	inline(await settled((s) => s.note?.relative === "win" && s.note.height === 21), 39);
 	await feed("k");
 	inline(await settled((s) => s.line === 37), 37);
 });
@@ -144,6 +146,53 @@ test("detached peek stays with its source split and scrolls a wrapped one-line n
 	assert.equal(next.list.id, initial.list.id);
 	assert.equal(next.focus, initial.list.id);
 	assert.equal(await remote("vim.api.nvim_win_get_cursor(other)[1]"), "1");
+});
+
+test("source exploration leaves the peek anchored until its line scrolls offscreen", options, async t => {
+	const { start, feed, runLua, remote, settled } = await peekFixture(t);
+	await start([{ line: 15 }, { line: 60 }]);
+	await feed("<C-w>k");
+	assert.equal(await remote("tostring(vim.api.nvim_get_current_win() == parent)"), "true");
+	await feed("2k");
+	await feed("<C-e>");
+	const anchored = await settled(s => s.open && s.line === 13 && s.note.row === s.row + 3);
+	assert.equal(anchored["pi-ide-peek"].line, 15);
+	await feed("<C-w>p");
+	await settled(s => s.open && s.focus === s.list.id);
+	await feed("<C-w>k");
+	await feed("G");
+	await settled(s => !s.open);
+	assert.equal(await remote("vim.fn.line('.')"), "150");
+	await runLua("vim.cmd.PiWalkPeek()");
+	inline(await settled(s => s.open && s.line === 15), 15);
+});
+
+test("config drives both footer and maps, highlights are buffer-local and cleared on jumps", options, async t => {
+	const { start, feed, runLua, remote, settled } = await peekFixture(t);
+	await runLua('vim.g.mapleader = " "; require("pi-ide").config.peek = {keys={switch="<leader>h",dismiss="z",finish="X",down="J"}}');
+	await start([{ line: 4, note: "λ napi_build_skb() skb->data struct sk_buff ETH_P_IP \`example\`" }, { line: 5 }]);
+	const view = await settled(s => s.open);
+	assert.match(view.footer, /J\/k Move.*Space h Note.*z Hide.*X End/);
+	const marks = async () => JSON.parse(await remote(`(function()
+		local api = vim.api
+		local ms = api.nvim_buf_get_extmarks(api.nvim_win_get_buf(${view.note.id}), api.nvim_get_namespaces()['pi-ide-peek-syntax'], 0, -1, {details=true})
+		local groups = {}
+		for _, m in ipairs(ms) do groups[#groups+1] = m[4].hl_group end
+		return vim.json.encode(groups)
+	end)()`));
+	assert.deepEqual(await marks(), ["Function", "Identifier", "Type", "Constant", "String"]);
+	await feed("<leader>h");
+	await settled(s => s.focus === s.note.id && /Space h List/.test(s.footer));
+	await feed("<leader>h");
+	await feed("J");
+	await settled(s => s.line === 5);
+	assert.deepEqual(await marks(), []);
+	await feed("z");
+	await settled(s => !s.open);
+	await runLua("vim.cmd.PiWalkPeek()");
+	await feed("X");
+	await settled(s => !s.open);
+	assert.equal(await remote("tostring(pcall(nav.peek))"), "false");
 });
 
 test("peek replacement, direct pane close, tiny windows and teardown do not leave stale state", options, async (t) => {

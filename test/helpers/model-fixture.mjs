@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 
 export async function startModel(t) {
 	const replies = [];
+	const background = [];
 	const requests = [];
 	let serverError;
 	const server = createServer(async (req, res) => {
@@ -12,11 +13,12 @@ export async function startModel(t) {
 			for await (const chunk of req) chunks.push(chunk);
 			const body = JSON.parse(Buffer.concat(chunks).toString());
 			requests.push(body);
-			const next = replies.shift();
+			const next = !body.tools?.length && background.length ? background.shift() : replies.shift();
 			assert.ok(next, "Unexpected model request");
 			if (next.sees) assert.ok(body.messages.some((m) => JSON.stringify(m).includes(next.sees)), `Missing context: ${next.sees}`);
 			if (next.tool) assert.ok(body.tools.some(({ function: fn }) => fn?.name === next.tool));
-			await next.before?.();
+			await next.before?.(res);
+			if (res.destroyed) return;
 			if (next.error) {
 				res.writeHead(400, { "Content-Type": "application/json" });
 				res.end(JSON.stringify({ error: { message: next.error } }));
@@ -41,5 +43,5 @@ export async function startModel(t) {
 	});
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
-	return { server, requests, replies, get error() { return serverError; } };
+	return { server, requests, replies, background, get error() { return serverError; } };
 }

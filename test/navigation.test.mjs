@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { registerNavigationTools, Walkthrough } from "../editor-tools.ts";
 import { setup, plugin, tabs, ack, invoke, luaVal } from "./helpers/environment.mjs";
@@ -30,27 +31,120 @@ test("walkthrough call renders streaming progress without trimming notes or gues
 	assert.equal(args.stops[0].note, note);
 });
 
-test("explicit movement origins distinguish overlapping editor jumps and late Pi replies", async () => {
+const idle = { isIdle: () => true, hasPendingMessages: () => false };
+
+test("explicit movement origins distinguish overlapping editor jumps and late Pi replies", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const turns = [];
 	const walk = new Walkthrough({ sendMessage(message, options) { if (options.triggerTurn) turns.push(message); } });
 	const event = { id: "t", title: "Tour", index: 1, total: 1, path: "/src/a.c", line: 1, note: "Start" };
 	await walk.request(async () => {
-		walk.update({ ...event, origin: "editor" });
+		walk.update({ ...event, origin: "editor" }, idle);
+		t.mock.timers.tick(750);
 		assert.equal(turns.length, 1);
-		walk.update(event); // legacy notification inside a Pi request
+		walk.onAgentSettled(false, idle);
+		walk.update(event, idle); // legacy notification inside a Pi request
+		t.mock.timers.tick(750);
 	});
-	walk.update({ ...event, origin: "pi" });
+	walk.update({ ...event, origin: "pi" }, idle);
+	t.mock.timers.tick(750);
 	assert.equal(turns.length, 1);
-	walk.update(event); // legacy editor movement
+	walk.update(event, idle); // legacy editor movement
+	t.mock.timers.tick(750);
 	assert.equal(turns.length, 2);
 });
 
-test("only confirmed quota failures pause explanations, scoped to the active walkthrough", () => {
+test("only the latest settled visit gets a turn, and only successful explanations suppress repeats", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const turns = [], notes = [];
+	const walk = new Walkthrough({ sendMessage(m, options) { (options.triggerTurn ? turns : notes).push(m); } });
+	const visit = (index, ctx = idle) => walk.update({
+		id: "rx", index, total: 6, title: "RX", note: "Stop " + index, path: "/a.c", line: index, origin: "editor",
+	}, ctx);
+	const finish = (stopReason) => {
+		walk.onAgentEnd({ messages: [{ role: "custom", ...turns.at(-1) }, { role: "assistant", stopReason, content: [{ type: "text", text: "Answer" }] }] }, idle);
+		walk.onAgentSettled(stopReason === "aborted", idle);
+	};
+	visit(2);
+	t.mock.timers.tick(749);
+	visit(4);
+	visit(3);
+	t.mock.timers.tick(749);
+	assert.equal(turns.length, 0);
+	assert.equal(notes.length, 3);
+	t.mock.timers.tick(1);
+	assert.match(turns[0].content, /Explain stop 3\/6 at "\/a.c:3"/);
+	visit(4);
+	visit(3); // already in progress
+	finish("stop");
+	visit(3); // already explained
+	t.mock.timers.tick(800);
+	assert.equal(turns.length, 1);
+	walk.explain({ id: "old", index: 3 }, idle);
+	walk.explain({ id: "rx", index: 2 }, idle);
+	assert.equal(turns.length, 1);
+	walk.explain({ id: "rx", index: 3 }, idle);
+	assert.equal(turns.length, 2);
+	assert.equal(notes.length, 6);
+	finish("stop");
+	visit(5, { ...idle, hasPendingMessages: () => true });
+	t.mock.timers.tick(750);
+	assert.equal(turns.length, 2);
+	walk.onAgentSettled(false, idle);
+	assert.equal(turns.length, 3);
+	finish("error");
+	visit(5);
+	t.mock.timers.tick(750);
+	assert.equal(turns.length, 4);
+	visit(4);
+	finish("aborted");
+	t.mock.timers.tick(750);
+	assert.equal(turns.length, 4);
+});
+
+test("no stale explanations after input, Pi movement, tour replacement, end, or disconnect", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const turns = [];
+	const walk = new Walkthrough({ sendMessage(m, options) { if (options.triggerTurn) turns.push(m); } });
+	const event = { id: "rx", index: 1, total: 1, title: "RX", note: "IRQ", path: "/a.c", line: 1 };
+	const waiting = () => walk.update({ ...event, origin: "editor" }, idle);
+	waiting();
+	walk.arrival();
+	walk.onAgentEnd({ messages: [{ role: "user" }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Answer" }] }] }, idle);
+	walk.onAgentSettled(false, idle);
+	t.mock.timers.tick(750);
+	walk.reset();
+	waiting();
+	walk.cancelExplanation();
+	t.mock.timers.tick(750);
+	waiting();
+	walk.update({ ...event, origin: "pi" }, idle);
+	t.mock.timers.tick(750);
+	waiting();
+	walk.update({ ...event, id: "replacement", origin: "pi" }, idle);
+	t.mock.timers.tick(750);
+	waiting();
+	walk.update({ id: "rx", ended: true }, idle);
+	t.mock.timers.tick(750);
+	waiting();
+	walk.reset();
+	t.mock.timers.tick(750);
+	assert.equal(turns.length, 0);
+});
+
+test("only confirmed quota failures pause explanations, scoped to the active walkthrough", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
 	const warnings = [], turns = [];
 	const ctx = { hasUI: true, ui: { notify: (text) => warnings.push(text) } };
 	const tour = new Walkthrough({ sendMessage(message, options) { if (options.triggerTurn) turns.push(message); } });
-	const jump = (id) => tour.update({ id, index: 1, total: 1, title: "RX", note: "IRQ", path: "/a.c", line: 1, origin: "editor" });
-	const finish = (start, stopReason, errorMessage) => tour.onAgentEnd({ messages: [start, { role: "assistant", stopReason, errorMessage }] }, ctx);
+	const jump = (id) => {
+		tour.update({ id, index: 1, total: 1, title: "RX", note: "IRQ", path: "/a.c", line: 1, origin: "editor" }, idle);
+		t.mock.timers.tick(750);
+	};
+	const finish = (start, stopReason, errorMessage) => {
+		tour.onAgentEnd({ messages: [start, { role: "assistant", stopReason, errorMessage }] }, ctx);
+		tour.onAgentSettled(stopReason === "aborted", idle);
+	};
 	const user = { role: "user" };
 	jump("a");
 	const explain = { role: "custom", ...turns[0] };
@@ -94,29 +188,28 @@ test("usage limit keeps notes and navigation working without further model calls
 	assert.equal(requests.length, count + 1);
 	const history = await messages();
 	assert.ok(history.some((m) => m.stopReason === "error" && m.errorMessage.includes("usage limit")));
-	assert.deepEqual(history.filter((m) => m.customType === "pi-ide.walkthrough-note").map((m) => m.content.split("\n").at(-1)),
-		[1, 2, 1, 2].map((line) => `Original note ${line}`));
+	assert.equal(history.some((m) => m.customType === "pi-ide.walkthrough-note"), false);
 	assert.equal(history.filter((m) => m.customType === "pi-ide.walkthrough-explain").length, 1);
-	await neovimTurn("vim.cmd.PiWalkPrev()", { ...ack, sees: "Original note 1" });
+	await neovimTurn("vim.cmd.PiWalkPrev(); vim.cmd.PiWalkNext()", { ...ack, sees: "Explain stop 2/2" });
 	assert.equal(requests.length, count + 2);
 });
 
 test("walkthrough permissions require both the approved file list and the active tour ID", () => {
 	const tour = new Walkthrough({ sendMessage() {} });
 	const stop = { path: "/src/a.c", line: 1, note: "Start" };
-	const event = { ...stop, id: "tour", title: "A", index: 1, total: 1 };
+	const event = { ...stop, id: "tour", title: "A", index: 1, total: 1, origin: "pi" };
 	tour.approve(event.id, [stop]);
 	assert.equal(tour.covers(stop.path), false);
-	tour.update(event);
+	tour.update(event, idle);
 	assert.equal(tour.covers(stop.path), true);
-	tour.update({ ...event, path: "/src/b.c" });
+	tour.update({ ...event, path: "/src/b.c" }, idle);
 	assert.equal(tour.covers("/src/b.c"), false);
-	tour.update({ ...event, id: "replacement" });
-	tour.update(event);
+	tour.update({ ...event, id: "replacement" }, idle);
+	tour.update(event, idle);
 	assert.equal(tour.covers(stop.path), false);
 	tour.approve(event.id, [stop]);
 	tour.reset(); // disconnect or session shutdown
-	tour.update(event);
+	tour.update(event, idle);
 	assert.equal(tour.covers(stop.path), false);
 });
 
@@ -233,11 +326,9 @@ test("walkthrough approval, editor notes, chat and editor navigation, and live b
 	assert.match(JSON.stringify(toolResult(read)), /unsaved fixture/);
 	assert.equal(await readFile(a, "utf8"), "first\nsaved\nlast\n");
 	const notes = (await messages()).filter((m) => m.customType === "pi-ide.walkthrough-note");
-	assert.equal(notes.length, 3);
-	assert.match(notes[0].content, /First stop fixture/);
-	assert.match(notes[1].content, /Second stop fixture/);
+	assert.equal(notes.length, 0); // editor already showed both notes
 	// A Neovim-side jump re-anchors Pi's active stop.
-	await neovimTurn("require('pi-ide.navigation').jump(2)");
+	await runLua("require('pi-ide.navigation').jump(2)");
 	const jumped = await prompt("Which stop is active?", { text: "second stop", sees: "b.txt" });
 	assert.match(JSON.stringify(jumped), /second stop/);
 	await runLua("vim.cmd.PiWalkEnd()");
@@ -487,6 +578,44 @@ test("walkthrough peek guards and keybindings jump immediately and dismiss", { s
 	assert.equal(await remote("tostring(vim.api.nvim_win_get_config(vim.api.nvim_get_current_win()).relative == '')"), "true");
 });
 
+test("rapid movements abort the obsolete automatic request and explain only the final destination", { skip: !plugin, timeout: 20000 }, async (t) => {
+	const { workspace, prompt, requests, messages, neovimTurn, remote, runLua } = await setup(t, plugin, {
+		"pi-ide": { walkthroughNotes: "editor", revealFile: "auto" },
+	});
+	const stops = [1, 2, 3, 4, 5].map((line) => ({ path: "rx.c", line, note: "Position " + line }));
+	await writeFile(join(workspace, "rx.c"), "one\ntwo\nthree\nfour\nfive\n");
+	await prompt("Start", invoke("start_walkthrough", { title: "RX", stops }), ack);
+	const count = requests.length;
+	let disconnected = false;
+	await neovimTurn("vim.cmd.PiWalkNext()", {
+		...ack, sees: "Explain stop 2/5", before: async (res) => {
+			res.once("close", () => { disconnected = !res.writableEnded; });
+			await runLua("vim.cmd.PiWalkNext(); vim.cmd.PiWalkNext(); vim.cmd.PiWalkNext(); vim.cmd.PiWalkPrev(); vim.cmd.PiWalkNext()");
+			await delay(1600); // the next request must arrive before this answer
+		},
+	}, { text: "Final answer at 5", sees: "Explain stop 5/5", before: () => assert.ok(disconnected) });
+	assert.equal(await remote(sourceLine), "5");
+	assert.equal(requests.length, count + 2);
+	await runLua("vim.cmd.PiWalkPrev(); vim.cmd.PiWalkNext(); vim.cmd('PiWalkJump 1')");
+	await delay(850);
+	assert.equal(requests.length, count + 2); // initial Pi stop already explained
+	await neovimTurn("vim.cmd.PiWalkExplain()", { ...ack, sees: "Explain stop 1/5" });
+	assert.equal(await remote(sourceLine), "1");
+	const history = await messages();
+	assert.ok(history.some(m => m.role === "assistant" && m.stopReason === "aborted"));
+	assert.equal(history.some(m => m.customType === "pi-ide.walkthrough-note"), false);
+	assert.deepEqual(history.filter(m => m.customType === "pi-ide.walkthrough-explain").map(m => m.details.index), [2, 5, 1]);
+	await runLua("vim.cmd('PiWalkJump 5')");
+	await delay(850);
+	assert.equal(requests.length, count + 3);
+	await prompt("Why did it do that?", ack);
+	assert.match(JSON.stringify(requests.at(-1).messages.at(-1)), /previousExplanation.*Final answer at 5/);
+	await runLua("vim.cmd('PiWalkJump 3')");
+	await prompt("Question instead", { ...ack, sees: "Position 3" });
+	await delay(850);
+	assert.equal(requests.length, count + 5);
+});
+
 test("a nonsequential list jump triggers one explanation, then Pi advances from that stop", { skip: !plugin, timeout: 20000 }, async (t) => {
 	const { workspace, prompt, requests, messages, neovimTurn, remote, runLua } = await setup(t, plugin, {
 		"pi-ide": { walkthroughNotes: "editor", revealFile: "auto" },
@@ -500,7 +629,7 @@ test("a nonsequential list jump triggers one explanation, then Pi advances from 
 	const count = requests.length;
 	await neovimTurn('vim.api.nvim_feedkeys("3j", "xt", false)');
 	assert.equal(requests.length, count + 1);
-	assert.match(JSON.stringify(requests.at(-1).messages.at(-2)), /Explain this stop now/);
+	assert.match(JSON.stringify(requests.at(-1).messages.at(-2)), /Explain stop 4\/5/);
 	assert.match(context(), /Position 4/);
 	await prompt("Next", invoke("navigate_walkthrough", { action: "next" }), ack);
 	assert.match(context(), /Position 5/);
@@ -510,7 +639,7 @@ test("a nonsequential list jump triggers one explanation, then Pi advances from 
 	await runLua("vim.cmd.PiWalkPeek()");
 	assert.equal(await remote("vim.api.nvim_win_get_cursor(0)[1]"), "5");
 	const notes = (await messages()).filter((m) => m.customType === "pi-ide.walkthrough-note");
-	assert.deepEqual(notes.map((m) => m.content.split("\n").at(-1)), ["Position 1", "Position 4", "Position 5"]);
+	assert.equal(notes.length, 0);
 });
 
 test("immediate context follows reveals and jumps; invalid stops never auto-advance", { skip: !plugin, timeout: 20000 }, async (t) => {
@@ -540,7 +669,8 @@ test("immediate context follows reveals and jumps; invalid stops never auto-adva
 	assert.equal(await remote("vim.fn.line('.')"), "3");
 	await neovimTurn('vim.api.nvim_feedkeys("j","xt",false)');
 	assert.match(context(), /fourth/);
-	await neovimTurn('vim.cmd("PiWalkJump 1")');
+	await runLua('vim.cmd("PiWalkJump 1")');
+	await prompt("What changed here?", ack);
 	assert.match(context(), /one\.c<\/file>.*buffer_modified/);
 });
 
