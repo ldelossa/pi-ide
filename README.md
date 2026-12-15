@@ -126,6 +126,8 @@ When an interactive tour or other editor presentation would help, Pi prompts the
 Say “walk me through this in Neovim” or “explain this in chat” to choose directly.
 Ordinary questions and background lookups should not interrupt you with a choice.
 Choosing the IDE does not authorize file navigation or edits.
+While the model prepares a walkthrough, the tool row shows the title and the stop being drafted.
+Pi waits for the complete list before asking for approval so you can see every location.
 Starting a walkthrough opens the first stop and prompts Pi to explain the code there immediately.
 Ask Pi to go next, back, or directly to a numbered stop.
 Neovim also offers `:PiWalkNext`, `:PiWalkPrev`, `:PiWalkJump 4` and `:PiWalkEnd`.
@@ -133,6 +135,9 @@ An unavailable stop does not advance the tour. Ask for a specific stop to skip i
 Questions and standalone reveals do not advance the tour.
 A reveal dismisses the peek until you reopen it or move to another stop.
 Pi records every visit in order, including revisits, and requests an explanation after editor-initiated jumps.
+If the provider reports an exhausted usage quota, Pi pauses automatic explanations for the current walkthrough.
+You can still navigate and read the original notes.
+Automatic explanations resume after your next successful prompt or when you start a new walkthrough.
 
 Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`):
 

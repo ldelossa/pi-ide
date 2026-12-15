@@ -2,12 +2,33 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Walkthrough } from "../editor-tools.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { registerNavigationTools, Walkthrough } from "../editor-tools.ts";
 import { setup, plugin, tabs, ack, invoke, luaVal } from "./helpers/environment.mjs";
 
 const sourceWindow = "require('pi-ide.peek').source_window(vim.api.nvim_get_current_win())";
 const sourceFile = `vim.fn.fnamemodify(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(${sourceWindow})), ':t')`;
 const sourceLine = `vim.api.nvim_win_get_cursor(${sourceWindow})[1]`;
+
+test("walkthrough call renders streaming progress without trimming notes or guessing totals", () => {
+	const tools = new Map();
+	registerNavigationTools({ registerTool(tool) { tools.set(tool.name, tool); } }, () => null, null);
+	const theme = { fg: (_, text) => text, bold: (text) => text };
+	const render = (args, flags = {}, width = 80) => tools.get("start_walkthrough").renderCall(args, theme, flags).render(width);
+	assert.match(render(undefined).join(""), /Preparing walkthrough · receiving stops/);
+	const note = "DMA descriptor details. ".repeat(30);
+	const args = { title: "Intel X710 🚀 RX", stops: [{ path: "rx.c", line: 1, note }, { path: "gro.c" }] };
+	const progress = render(args).join("\n");
+	assert.match(progress, /Preparing walkthrough · drafting stop 2/);
+	assert.match(progress, /Intel X710 🚀 RX/);
+	assert.doesNotMatch(progress, /descriptor|gro.c|2 stops/);
+	assert.ok(render(args, {}, 15).every((line) => visibleWidth(line) <= 15));
+	assert.doesNotMatch(render({ title: "RX\n\x1b[2J", stops: null }).join(""), /\x1b/);
+	assert.match(render({ stops: args.stops.slice(0, 1) }, { argsComplete: true })[0], /Start walkthrough · 1 stop\s*$/);
+	args.stops[1] = { path: "gro.c", line: 2, note };
+	assert.match(render(args, { executionStarted: true })[0], /Start walkthrough · 2 stops/);
+	assert.equal(args.stops[0].note, note);
+});
 
 test("explicit movement origins distinguish overlapping editor jumps and late Pi replies", async () => {
 	const turns = [];
@@ -22,6 +43,62 @@ test("explicit movement origins distinguish overlapping editor jumps and late Pi
 	assert.equal(turns.length, 1);
 	walk.update(event); // legacy editor movement
 	assert.equal(turns.length, 2);
+});
+
+test("only confirmed quota failures pause explanations, scoped to the active walkthrough", () => {
+	const warnings = [], turns = [];
+	const ctx = { hasUI: true, ui: { notify: (text) => warnings.push(text) } };
+	const tour = new Walkthrough({ sendMessage(message, options) { if (options.triggerTurn) turns.push(message); } });
+	const jump = (id) => tour.update({ id, index: 1, total: 1, title: "RX", note: "IRQ", path: "/a.c", line: 1, origin: "editor" });
+	const finish = (start, stopReason, errorMessage) => tour.onAgentEnd({ messages: [start, { role: "assistant", stopReason, errorMessage }] }, ctx);
+	const user = { role: "user" };
+	jump("a");
+	const explain = { role: "custom", ...turns[0] };
+	finish(explain, "error", "Request timed out");
+	finish(explain, "error", "429: rate limit exceeded");
+	finish(explain, "aborted", "usage_limit_reached");
+	finish({ role: "custom", customType: "other" }, "error", "usage_limit_reached");
+	assert.equal(warnings.length, 0);
+	finish(explain, "error", "usage_limit_reached");
+	finish(user, "error", "insufficient_quota");
+	finish(explain, "stop");
+	jump("a");
+	assert.equal(warnings.length, 1);
+	assert.equal(turns.length, 1);
+	jump("b");
+	finish(explain, "error", "usage_limit_reached"); // delayed result from tour a
+	jump("b");
+	assert.equal(turns.length, 3);
+	finish(user, "error", "You exceeded your current quota");
+	jump("b");
+	assert.equal(turns.length, 3);
+	tour.reset();
+	jump("b");
+	assert.equal(turns.length, 4);
+});
+
+test("usage limit keeps notes and navigation working without further model calls until a successful prompt", { skip: !plugin, timeout: 15000 }, async (t) => {
+	const { workspace, prompt, neovimTurn, runLua, remote, messages, requests, notification } = await setup(t, plugin, {
+		"pi-ide": { revealFile: "auto", walkthroughNotes: "editor" },
+	});
+	await writeFile(join(workspace, "rx.c"), "one\ntwo\n");
+	const stops = [1, 2].map((line) => ({ path: "rx.c", line, note: `Original note ${line}` }));
+	await prompt("Show RX", invoke("start_walkthrough", { title: "RX", stops }), ack);
+	await neovimTurn("vim.cmd.PiWalkNext()", { error: "Codex error: The usage limit has been reached" });
+	assert.match((await notification("Walkthrough notes and navigation")).message, /resume/);
+	const count = requests.length;
+	await runLua("vim.cmd.PiWalkPrev(); vim.cmd.PiWalkNext()");
+	assert.equal(await remote(sourceLine), "2");
+	// A user turn is also a barrier for the preceding editor notifications.
+	await prompt("Explain this stop", { ...ack, sees: "Original note 2" });
+	assert.equal(requests.length, count + 1);
+	const history = await messages();
+	assert.ok(history.some((m) => m.stopReason === "error" && m.errorMessage.includes("usage limit")));
+	assert.deepEqual(history.filter((m) => m.customType === "pi-ide.walkthrough-note").map((m) => m.content.split("\n").at(-1)),
+		[1, 2, 1, 2].map((line) => `Original note ${line}`));
+	assert.equal(history.filter((m) => m.customType === "pi-ide.walkthrough-explain").length, 1);
+	await neovimTurn("vim.cmd.PiWalkPrev()", { ...ack, sees: "Original note 1" });
+	assert.equal(requests.length, count + 2);
 });
 
 test("walkthrough permissions require both the approved file list and the active tour ID", () => {

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { relative, resolve } from "node:path";
-import { SettingsManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SettingsManager, type AgentEndEvent, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
 import type { IdeClient, McpResult } from "./client.ts";
 
 export const pathField = { type: "string", minLength: 1, description: "Absolute path or path relative to Pi's working directory" };
@@ -88,6 +89,7 @@ export class Walkthrough {
 	}
 
 	private active?: ActiveStop;
+	private explanationsPaused = false;
 	private approval?: { id: string; paths: Set<string> };
 
 	private readonly pi: ExtensionAPI;
@@ -99,6 +101,28 @@ export class Walkthrough {
 	reset(): void {
 		this.active = undefined;
 		this.approval = undefined;
+		this.explanationsPaused = false;
+	}
+
+	// Use the completed run, not individual streaming updates or rendered error text.
+	// Only a successful user turn proves that the user can get an answer again.
+	onAgentEnd({ messages }: AgentEndEvent, ctx: ExtensionContext): void {
+		if (!this.active) return;
+		const reply = messages.findLast((m) => m.role === "assistant");
+		if (reply?.role !== "assistant") return;
+		const userTurn = messages.some((m) => m.role === "user");
+		if (this.explanationsPaused) {
+			if (userTurn && reply.stopReason === "stop") this.explanationsPaused = false;
+			return;
+		}
+		if (reply.stopReason !== "error" ||
+			!/(?:\busage limit (?:has been )?reached\b|\busage_limit_reached\b|\binsufficient_quota\b|\bexceeded your current quota\b)/i.test(reply.errorMessage ?? "")) return;
+		const explanation = messages.findLast((m) => m.role === "custom" && m.customType === "pi-ide.walkthrough-explain");
+		if (explanation?.role === "custom") {
+			if ((explanation.details as { walkthroughId?: string } | undefined)?.walkthroughId !== this.active.id) return;
+		} else if (!userTurn) return;
+		this.explanationsPaused = true;
+		if (ctx.hasUI) ctx.ui.notify("Usage limit reached. Walkthrough notes and navigation still work. Automatic explanations will resume after your next successful prompt.", "warning");
 	}
 
 	// Only Pi's confirmed preview can grant access. Editor notifications identify
@@ -122,8 +146,9 @@ export class Walkthrough {
 		}
 		if (typeof value.title !== "string" || typeof value.path !== "string" || typeof value.note !== "string" ||
 			typeof value.index !== "number" || typeof value.total !== "number" || typeof value.line !== "number") return;
-		if (this.active?.id !== value.id && this.approval?.id !== value.id) {
-			this.approval = undefined;
+		if (this.active?.id !== value.id) {
+			this.explanationsPaused = false;
+			if (this.approval?.id !== value.id) this.approval = undefined;
 		}
 		const stop = this.active = value as ActiveStop;
 		const note = `${stop.title} (${stop.index}/${stop.total}) · ${target(stop)}\n${stop.note}`;
@@ -133,10 +158,11 @@ export class Walkthrough {
 			content: note,
 			details: { editorNoteShown: stop.noteShown },
 		}, { triggerTurn: false, deliverAs: "steer" });
+		if (this.explanationsPaused) return;
 		// Notifications may arrive after a tool reply or during a different RPC.
 		if (value.origin === "editor" || (value.origin === undefined && this.pending === 0)) {
 			this.pi.sendMessage({
-				customType: "pi-ide.walkthrough-explain", display: false,
+				customType: "pi-ide.walkthrough-explain", display: false, details: { walkthroughId: stop.id },
 				content: "Explain this stop now: what the code does and why it matters here. Then wait for the user. Do not advance.",
 			}, { triggerTurn: true, deliverAs: "steer" });
 		}
@@ -204,6 +230,18 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 	});
 	pi.registerTool({
 		name: "start_walkthrough", label: "start walkthrough",
+		renderCall(args, theme, context) {
+			// The streaming JSON parser can return a partially written last stop.
+			// Show the current stop number, not a guessed total or approval state.
+			const input = args as { title?: unknown; stops?: unknown } | undefined;
+			const count = Array.isArray(input?.stops) ? input.stops.length : 0;
+			const complete = context.argsComplete || context.executionStarted;
+			const label = complete ? "Start walkthrough" : "Preparing walkthrough";
+			const status = complete ? `${count} stop${count === 1 ? "" : "s"}` : count ? `drafting stop ${count}` : "receiving stops…";
+			const title = typeof input?.title === "string" ? input.title.slice(0, 180).replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim() : "";
+			const heading = theme.fg("toolTitle", theme.bold(label)) + theme.fg("muted", ` · ${status}`);
+			return new Text(title ? `${heading}\n${title}` : heading, 0, 0);
+		},
 		description: "Guide the user through verified source locations in the IDE, one stop at a time. Start at stop 1 after the user chooses an IDE walkthrough.",
 		promptSnippet: "Start an interactive, user-paced code walkthrough in the connected IDE.",
 		promptGuidelines: ["Starting a walkthrough lands on stop 1. Explain it in the same response, just like a next or previous stop. A tour overview, editor note or navigation instructions alone are not an explanation."],

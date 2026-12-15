@@ -377,6 +377,8 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	pi.on("agent_end", (event, ctx) => walkthrough?.onAgentEnd(event, ctx));
+
 	pi.on("before_agent_start", async (event) => {
 		const guidance = presentationGuidance(editorCapabilities(client, pi.getActiveTools()));
 		if (guidance) return { systemPrompt: event.systemPrompt + "\n\n" + guidance };

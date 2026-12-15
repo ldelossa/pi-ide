@@ -17,6 +17,11 @@ export async function startModel(t) {
 			if (next.sees) assert.ok(body.messages.some((m) => JSON.stringify(m).includes(next.sees)), `Missing context: ${next.sees}`);
 			if (next.tool) assert.ok(body.tools.some(({ function: fn }) => fn?.name === next.tool));
 			await next.before?.();
+			if (next.error) {
+				res.writeHead(400, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: { message: next.error } }));
+				return;
+			}
 			const sequence = requests.length;
 			const delta = next.tool ? {
 				tool_calls: [{ index: 0, id: `call_${sequence}`, type: "function", function: { name: next.tool, arguments: JSON.stringify(next.args) } }],
