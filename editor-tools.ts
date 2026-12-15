@@ -74,10 +74,13 @@ async function permitted(ctx: ExtensionContext, auto: boolean, title: string, bo
 	return allowed;
 }
 
+// True while a Pi navigation tool is awaiting its editor RPC, so its
+// walkthrough_changed notification records the stop without starting another turn.
+let navigationInFlight = false;
+
 export class Walkthrough {
 	private active?: ActiveStop;
 	private approval?: { id: string; paths: Set<string> };
-	private seen = new Set<string>();
 
 	private readonly pi: ExtensionAPI;
 
@@ -88,7 +91,6 @@ export class Walkthrough {
 	reset(): void {
 		this.active = undefined;
 		this.approval = undefined;
-		this.seen.clear();
 	}
 
 	// Only Pi's confirmed preview can grant access. Editor notifications identify
@@ -112,20 +114,25 @@ export class Walkthrough {
 		}
 		if (typeof value.title !== "string" || typeof value.path !== "string" || typeof value.note !== "string" ||
 			typeof value.index !== "number" || typeof value.total !== "number" || typeof value.line !== "number") return;
-		if (this.active?.id !== value.id) {
-			this.seen.clear();
-			if (this.approval?.id !== value.id) this.approval = undefined;
+		if (this.active?.id !== value.id && this.approval?.id !== value.id) {
+			this.approval = undefined;
 		}
 		const stop = this.active = value as ActiveStop;
-		const key = `${stop.id}:${stop.index}`;
-		if (this.seen.has(key)) return;
-		this.seen.add(key);
-		// A user-visible custom message is persisted in the session. A stop is not a new prompt.
+		const note = `${stop.title} (${stop.index}/${stop.total}) · ${target(stop)}\n${stop.note}`;
+		// Re-iterate every stop so the transcript keeps its order, even after jumps.
 		this.pi.sendMessage({
 			customType: "pi-ide.walkthrough-note", display: true,
-			content: `${stop.title} (${stop.index}/${stop.total}) · ${target(stop)}\n${stop.note}`,
+			content: note,
 			details: { editorNoteShown: stop.noteShown },
 		}, { triggerTurn: false, deliverAs: "steer" });
+		// A Neovim-initiated jump (no navigation tool in flight) starts a turn to
+		// explain the stop, so out-of-order jumps still read clearly.
+		if (!navigationInFlight) {
+			this.pi.sendMessage({
+				customType: "pi-ide.walkthrough-explain", display: false,
+				content: "Explain this stop now: what the code does and why it matters here. Then wait for the user. Do not advance.",
+			}, { triggerTurn: true, deliverAs: "steer" });
+		}
 	}
 
 	arrival(first?: { id: string; stop: Stop; total: number }): ReturnType<typeof textResult> {
@@ -140,7 +147,7 @@ export class Walkthrough {
 
 	context(): string | null {
 		if (!this.active) return null;
-		return `<ide_walkthrough>\nUse navigate_walkthrough for next or previous only when the user asks. It reveals the stop itself. Do not call reveal_file to advance or repeat it. Questions do not move the tour.\n${JSON.stringify(this.active).replaceAll("<", "\\u003c")}\n</ide_walkthrough>`;
+		return `<ide_walkthrough>\nUse navigate_walkthrough for next or previous only when the user asks. It reveals the stop itself. Do not call reveal_file to advance or repeat it. Questions do not move the tour.\nStops may be reached out of order when the user jumps in the editor. Explain the current stop and do not treat an unvisited earlier stop as a mistake.\n${JSON.stringify(this.active).replaceAll("<", "\\u003c")}\n</ide_walkthrough>`;
 	}
 }
 
@@ -206,7 +213,12 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 			}
 			if (currentClient() !== client) throw new Error("The editor connection changed before the walkthrough.");
 			const id = randomUUID();
-			expectEditor(await client.callTool("startWalkthrough", { id, title, stops, show_notes: preferences.editorNotes }, MAX_EDITOR_TIMEOUT_MS), "WALKTHROUGH_STARTED");
+			navigationInFlight = true;
+			try {
+				expectEditor(await client.callTool("startWalkthrough", { id, title, stops, show_notes: preferences.editorNotes }, MAX_EDITOR_TIMEOUT_MS), "WALKTHROUGH_STARTED");
+			} finally {
+				navigationInFlight = false;
+			}
 			if (!preferences.auto && currentClient() === client) walkthrough.approve(id, stops);
 			return walkthrough.arrival({ id, stop: stops[0], total: stops.length });
 		},
@@ -219,7 +231,13 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 			const client = requireTool(currentClient, "navigateWalkthrough");
 			const { action } = params as { action: string };
 			signal?.throwIfAborted();
-			const result = expectEditor(await client.callTool("navigateWalkthrough", { action }, MAX_EDITOR_TIMEOUT_MS), "WALKTHROUGH_MOVED", "WALKTHROUGH_BOUNDARY");
+			let result: string;
+			navigationInFlight = true;
+			try {
+				result = expectEditor(await client.callTool("navigateWalkthrough", { action }, MAX_EDITOR_TIMEOUT_MS), "WALKTHROUGH_MOVED", "WALKTHROUGH_BOUNDARY");
+			} finally {
+				navigationInFlight = false;
+			}
 			if (result === "WALKTHROUGH_BOUNDARY") return textResult("No walkthrough stop in that direction.");
 			if (action === "end") return textResult("Walkthrough ended.");
 			return walkthrough.arrival();

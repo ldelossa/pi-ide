@@ -137,7 +137,13 @@ async function setup(t, pluginDir, settings, { piArgs = [], editorOnly = false }
 		assert.equal(response.success, true);
 		return response.data.messages;
 	}
-	return { workspace, lockDir, remote, runLua, prompt, notification, takeDialog, write, edit, toolResult, messages, pi, requests, command };
+	async function neovimTurn(lua, reply = ack) {
+		const start = records.length;
+		replies.push(reply);
+		await runLua(lua);
+		await waitFor((r) => r.type === "agent_settled", start);
+	}
+	return { workspace, lockDir, remote, runLua, prompt, notification, takeDialog, write, edit, toolResult, messages, pi, requests, command, neovimTurn };
 }
 
 const tabs = "#vim.api.nvim_list_tabpages()";

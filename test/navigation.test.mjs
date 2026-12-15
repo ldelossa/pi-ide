@@ -54,7 +54,7 @@ test("the first model reply gets the stop and explanation cue before any navigat
 	const move = (action) => prompt(action, invoke("navigate_walkthrough", { action }), ack);
 	await checkArrival(move("next"), 2);
 	await checkArrival(move("back"), 1);
-	assert.equal((await notes()).length, 2);
+	assert.equal((await notes()).length, 3);
 	for (const action of ["back", "end"]) {
 		assert.ok(!toolResult(await move(action)).result.content[0].text.includes(explanation));
 	}
@@ -106,7 +106,7 @@ test("one approval covers listed files, not outside files or later walks", { ski
 });
 
 test("walkthrough approval, editor notes, chat and editor navigation, and live buffer reads", { skip: !plugin, timeout: 30000 }, async (t) => {
-	const { workspace, remote, runLua, prompt, takeDialog, toolResult, messages } = await setup(t, plugin, { "pi-ide": { walkthroughNotes: "editor" } });
+	const { workspace, remote, runLua, prompt, takeDialog, toolResult, messages, neovimTurn } = await setup(t, plugin, { "pi-ide": { walkthroughNotes: "editor" } });
 	const a = join(workspace, "a.txt"), b = join(workspace, "b.txt");
 	await writeFile(a, "first\nsaved\nlast\n");
 	await writeFile(b, "other\nstop\n");
@@ -123,7 +123,7 @@ test("walkthrough approval, editor notes, chat and editor navigation, and live b
 	assert.equal(toolResult(await start)?.isError, false);
 	assert.equal(await remote(line), "2");
 	assert.equal(await remote("(function() for _, w in ipairs(vim.api.nvim_list_wins()) do local c=vim.api.nvim_win_get_config(w); if c.relative=='win' and not c.focusable then return true end end; return false end)()"), "true");
-	await runLua("vim.cmd.PiWalkNext()");
+	await neovimTurn("vim.cmd.PiWalkNext()");
 	const chat = await prompt("Explain this stop without moving", { text: "Still at the second stop", sees: '<ide_walkthrough>' });
 	assert.match(JSON.stringify(chat), /Still at the second stop/);
 	assert.equal(await remote("vim.fn.expand('%:t')"), "b.txt");
@@ -136,11 +136,11 @@ test("walkthrough approval, editor notes, chat and editor navigation, and live b
 	assert.match(JSON.stringify(toolResult(read)), /unsaved fixture/);
 	assert.equal(await readFile(a, "utf8"), "first\nsaved\nlast\n");
 	const notes = (await messages()).filter((m) => m.customType === "pi-ide.walkthrough-note");
-	assert.equal(notes.length, 2);
+	assert.equal(notes.length, 3);
 	assert.match(notes[0].content, /First stop fixture/);
 	assert.match(notes[1].content, /Second stop fixture/);
 	// A Neovim-side jump re-anchors Pi's active stop.
-	await runLua("require('pi-ide.navigation').jump(2)");
+	await neovimTurn("require('pi-ide.navigation').jump(2)");
 	const jumped = await prompt("Which stop is active?", { text: "second stop", sees: "b.txt" });
 	assert.match(JSON.stringify(jumped), /second stop/);
 	await runLua("vim.cmd.PiWalkEnd()");
@@ -148,7 +148,7 @@ test("walkthrough approval, editor notes, chat and editor navigation, and live b
 });
 
 test("Neovim UI text: walkthrough notes, status window, and diff panes", { skip: !plugin, timeout: 30000 }, async (t) => {
-	const { workspace, remote, runLua, prompt, takeDialog, toolResult, write, notification } = await setup(t, plugin, { "pi-ide": { walkthroughNotes: "editor" } });
+	const { workspace, remote, runLua, prompt, takeDialog, toolResult, write, notification, neovimTurn } = await setup(t, plugin, { "pi-ide": { walkthroughNotes: "editor" } });
 	const a = join(workspace, "a.txt");
 	await writeFile(a, "one\ntwo\nthree\n");
 	await runLua(`vim.o.lines = 40; vim.o.columns = 100; vim.cmd.edit(${JSON.stringify(a)})`);
@@ -175,7 +175,7 @@ test("Neovim UI text: walkthrough notes, status window, and diff panes", { skip:
 	assert.match(noteOne, /Stop 1\/2/);
 	assert.match(noteOne, /Note one/);
 
-	await runLua("vim.cmd.PiWalkNext()");
+	await neovimTurn("vim.cmd.PiWalkNext()");
 	const noteTwo = await floating("Note two");
 	assert.match(noteTwo, /Stop 2\/2/);
 	assert.match(noteTwo, /Note two/);

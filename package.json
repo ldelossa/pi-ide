@@ -1,6 +1,6 @@
 {
 	"name": "@ldelossa/pi-ide",
-	"version": "0.4.1",
+	"version": "0.4.2",
 	"description": "Connect Pi to your editor for interactive diff reviews, guided code walkthroughs, unsaved buffer reads and language server tools.",
 	"keywords": [
 		"pi-package",
