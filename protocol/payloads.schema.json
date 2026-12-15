@@ -1,0 +1,146 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Pi IDE decoded responses, notification params and shared types",
+  "definitions": {
+    "position": {
+      "type": "object", "required": ["line", "character"],
+      "properties": { "line": { "type": "integer", "minimum": 0 }, "character": { "type": "integer", "minimum": 0 } }
+    },
+    "range": {
+      "type": "object", "required": ["start", "end"],
+      "properties": { "start": { "$ref": "#/definitions/position" }, "end": { "$ref": "#/definitions/position" } }
+    },
+    "server": {
+      "type": "object", "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 1 }, "name": { "type": "string" },
+        "operations": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "readiness": { "enum": ["initializing", "indexing", "ready", "unknown"] }, "progress": { "type": "string" }
+      }
+    },
+    "content": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "required": ["type", "text"],
+        "properties": { "type": { "const": "text" }, "text": { "type": "string" } }
+      }
+    },
+    "openDiff": {
+      "type": "array", "minItems": 2, "maxItems": 2,
+      "items": [{ "enum": ["FILE_SAVED", "DIFF_REJECTED"] }, { "type": "string" }]
+    },
+    "openReview": {
+      "type": "array", "minItems": 1, "maxItems": 2,
+      "items": [{ "const": "DIFF_OPENED" }, { "type": "string" }]
+    },
+    "updateDiff": {
+      "type": "array", "minItems": 1, "maxItems": 2,
+      "items": [{ "enum": ["DIFF_UPDATED", "DIFF_STALE"] }, { "type": "string" }]
+    },
+    "getReviewDraft": {
+      "type": "array", "minItems": 3, "maxItems": 3,
+      "items": [{ "const": "DIFF_DRAFT" }, { "type": "string" }, { "type": "string" }]
+    },
+    "close_tab": { "const": ["TAB_CLOSED"] },
+    "revealFile": { "const": ["FILE_REVEALED"] },
+    "startWalkthrough": { "const": ["WALKTHROUGH_STARTED"] },
+    "navigateWalkthrough": { "enum": [["WALKTHROUGH_MOVED"], ["WALKTHROUGH_BOUNDARY"]] },
+    "getDiagnostics": {
+      "type": "object", "additionalProperties": {
+        "type": "array", "items": {
+          "type": "object", "required": ["severity", "message", "range"],
+          "properties": {
+            "severity": { "enum": ["Error", "Warning", "Information", "Hint", "Unknown"] },
+            "message": { "type": "string" }, "range": { "$ref": "#/definitions/range" }
+          }
+        }
+      }
+    },
+    "getOpenEditorTabs": {
+      "type": "array", "items": {
+        "type": "object", "required": ["uri", "isActive", "isDirty", "languageId"],
+        "properties": {
+          "uri": { "type": "string" }, "isActive": { "type": "boolean" },
+          "isDirty": { "type": "boolean" }, "languageId": { "type": "string" }
+        }
+      }
+    },
+    "readEditorBuffer": {
+      "type": "object", "required": ["path", "modified", "revision", "offset", "totalLines", "text"],
+      "properties": {
+        "path": { "type": "string" }, "modified": { "type": "boolean" }, "revision": { "type": "string" },
+        "offset": { "type": "integer", "minimum": 1 }, "totalLines": { "type": "integer", "minimum": 1 },
+        "nextOffset": { "type": "integer", "minimum": 1 }, "clippedLine": { "type": "boolean" }, "text": { "type": "string" }
+      }
+    },
+    "lspRequest": {
+      "type": "object", "required": ["result"],
+      "properties": {
+        "server": { "$ref": "#/definitions/server" }, "positionEncoding": { "enum": ["utf-8", "utf-16", "utf-32"] },
+        "truncated": { "type": "boolean" }, "retryable": { "type": "boolean" }, "message": { "type": "string" }
+      },
+      "if": { "required": ["server"] },
+      "then": {
+        "if": { "required": ["retryable"], "properties": { "retryable": { "const": true } } },
+        "else": { "required": ["positionEncoding"] }
+      },
+      "else": {
+        "properties": { "result": { "type": "array", "items": {
+          "allOf": [{ "$ref": "#/definitions/server" }, { "type": "object", "required": ["operations"] }]
+        } } }
+      }
+    },
+    "editResult": {
+      "type": "object", "required": ["status"],
+      "oneOf": [
+        { "properties": { "status": { "const": "no_edit" } } },
+        { "required": ["reason", "edit"], "properties": {
+          "status": { "const": "inspect_only" }, "reason": { "type": "string" }, "edit": { "type": "object" }
+        } },
+        { "required": ["path", "sha256", "edits"], "properties": {
+          "status": { "const": "stage" }, "path": { "type": "string" },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "edits": { "type": "array", "minItems": 1, "items": {
+            "type": "object", "required": ["range", "newText"],
+            "properties": { "range": { "$ref": "#/definitions/range" }, "newText": { "type": "string" } }
+          } }
+        } }
+      ]
+    },
+    "timeout": {
+      "type": "object", "required": ["reason", "retryable", "server"],
+      "properties": { "reason": { "const": "timeout" }, "retryable": { "const": true }, "server": { "$ref": "#/definitions/server" } }
+    },
+    "review_resolved": {
+      "type": "object", "required": ["tab_name", "status"],
+      "properties": { "tab_name": { "type": "string" }, "text": { "type": "string" } },
+      "oneOf": [
+        { "required": ["text"], "properties": { "status": { "const": "FILE_SAVED" } } },
+        { "properties": { "status": { "const": "DIFF_REJECTED" } } }
+      ]
+    },
+    "selection_changed": {
+      "type": "object", "oneOf": [
+        { "required": ["cleared"], "properties": { "cleared": { "const": true } } },
+        { "required": ["filePath", "text", "selection"], "properties": {
+          "filePath": { "type": "string" }, "text": { "type": "string" }, "modified": { "type": "boolean" },
+          "selection": { "allOf": [{ "$ref": "#/definitions/range" }, {
+            "type": "object", "required": ["isEmpty"], "properties": { "isEmpty": { "type": "boolean" } }
+          }] }
+        } }
+      ]
+    },
+    "walkthrough_changed": {
+      "type": "object", "required": ["id"], "properties": { "id": { "type": "string" } },
+      "oneOf": [
+        { "required": ["ended"], "properties": { "ended": { "const": true } } },
+        { "required": ["title", "index", "total", "path", "line", "note", "noteShown"], "properties": {
+          "title": { "type": "string" }, "index": { "type": "integer", "minimum": 1, "maximum": 20 },
+          "total": { "type": "integer", "minimum": 1, "maximum": 20 }, "path": { "type": "string" },
+          "line": { "type": "integer", "minimum": 1 }, "column": { "type": "integer", "minimum": 1 },
+          "note": { "type": "string" }, "noteShown": { "type": "boolean" }
+        } }
+      ]
+    }
+  }
+}

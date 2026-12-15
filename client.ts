@@ -18,6 +18,14 @@ export type McpResult = { content: McpContent };
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void };
 
+export class IdeRequestError extends Error {
+	readonly data: unknown;
+	constructor(error: { code: number; message: string; data?: unknown }) {
+		super(`${error.code}: ${error.message}`);
+		this.data = error.data;
+	}
+}
+
 const AUTH_HEADER = "x-pi-ide-authorization";
 const PROTOCOL_VERSION = "2024-11-05";
 
@@ -91,6 +99,7 @@ export class IdeClient {
 	public readonly lockfile: Lockfile;
 	public supportsReviews = false;
 	public supportsDrafts = false;
+	private toolNames = new Set<string>();
 	private pending = new Map<string, Pending>();
 	public onNotification: NotificationHandler = () => {};
 	public onClose: () => void = () => {};
@@ -120,6 +129,7 @@ export class IdeClient {
 			const result = await this.request("tools/list", undefined, 1500).catch(() => null) as
 				| { tools?: { name: string }[] } | null;
 			const names = new Set(Array.isArray(result?.tools) ? result.tools.map((tool) => tool?.name) : []);
+			this.toolNames = names;
 			this.supportsReviews = names.has("openReview") && names.has("updateDiff");
 			this.supportsDrafts = this.supportsReviews && names.has("getReviewDraft");
 		} catch (err) {
@@ -129,6 +139,10 @@ export class IdeClient {
 			} catch {}
 			throw err;
 		}
+	}
+
+	supportsTool(name: string): boolean {
+		return this.toolNames.has(name);
 	}
 
 	isConnected(): boolean {
@@ -143,32 +157,39 @@ export class IdeClient {
 		this.handleClose();
 	}
 
-	request(method: string, params?: unknown, timeoutMs?: number): Promise<unknown> {
+	request(method: string, params?: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<unknown> {
+		if (signal?.aborted) return Promise.reject(signal.reason);
 		if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
 			return Promise.reject(new Error("IDE not connected"));
 		}
 		const id = randomUUID();
 		const payload = JSON.stringify({ jsonrpc: "2.0", id, method, params });
 		return new Promise((resolve, reject) => {
+			// Aborting drops the local waiter only. Use this for read-only probes,
+			// not as a way to cancel an editor mutation already sent over the wire.
+			const abort = () => this.pending.get(id)?.reject(signal!.reason);
 			const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
-				this.pending.delete(id);
-				reject(new Error(`IDE request timed out: ${method}`));
+				this.pending.get(id)?.reject(new Error(`IDE request timed out: ${method}`));
 			}, timeoutMs);
+			const cleanup = () => {
+				this.pending.delete(id);
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", abort);
+			};
 			this.pending.set(id, {
-				resolve: (value) => { clearTimeout(timer); resolve(value); },
-				reject: (error) => { clearTimeout(timer); reject(error); },
+				resolve: (value) => { cleanup(); resolve(value); },
+				reject: (error) => { cleanup(); reject(error); },
 			});
+			signal?.addEventListener("abort", abort, { once: true });
 			this.ws!.send(payload, (err) => {
 				if (!err) return;
-				const pending = this.pending.get(id);
-				this.pending.delete(id);
-				pending?.reject(err);
+				this.pending.get(id)?.reject(err);
 			});
 		});
 	}
 
-	callTool(name: string, args: Record<string, unknown>, timeoutMs?: number): Promise<McpResult> {
-		return this.request("tools/call", { name, arguments: args }, timeoutMs) as Promise<McpResult>;
+	callTool(name: string, args: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<McpResult> {
+		return this.request("tools/call", { name, arguments: args }, timeoutMs, signal) as Promise<McpResult>;
 	}
 
 	private handleMessage(text: string): void {
@@ -188,8 +209,7 @@ export class IdeClient {
 		if (msg.id !== undefined && typeof msg.method !== "string") {
 			const pending = this.pending.get(String(msg.id));
 			if (!pending) return;
-			this.pending.delete(String(msg.id));
-			if (msg.error) pending.reject(new Error(`${msg.error.code}: ${msg.error.message}`));
+			if (msg.error) pending.reject(new IdeRequestError(msg.error));
 			else pending.resolve(msg.result);
 			return;
 		}

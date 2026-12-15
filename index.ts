@@ -7,9 +7,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { IdeClient, isPidAlive, isPortListening, listLockfiles, type Lockfile, matchesCwd } from "./client.ts";
 import { registerReviewTools, Reviews } from "./reviews.ts";
+import { registerEditorBufferTool, registerNavigationTools, Walkthrough } from "./editor-tools.ts";
+import { registerLspTools } from "./lsp-tools.ts";
+import { createToolExposure } from "./tool-exposure.ts";
 
 type Selection = { startLine: number; endLine: number; text: string };
-type EditorState = { filePath: string | null; cursorLine: number | null; selection: Selection | null };
+type EditorState = { filePath: string | null; cursorLine: number | null; selection: Selection | null; modified?: boolean };
 
 const MAX_SELECTION_LINES = 100;
 const WIDGET_KEY = "pi-ide";
@@ -72,10 +75,13 @@ let client: IdeClient | null = null;
 let state: EditorState = { filePath: null, cursorLine: null, selection: null };
 let ui: ExtensionUIContext | null = null;
 const reviews = new Reviews(renderWidget);
+let walkthrough: Walkthrough | undefined;
+let syncTools: ReturnType<typeof createToolExposure>;
 
 function disconnectFromIde(): void {
 	clearStickyLockfile();
 	closeConnection();
+	syncTools(null);
 }
 
 function closeConnection(): void {
@@ -90,6 +96,7 @@ function closeConnection(): void {
 }
 
 function resetState(): void {
+	walkthrough?.reset();
 	state = { filePath: null, cursorLine: null, selection: null };
 }
 
@@ -117,10 +124,18 @@ function onNotification(method: string, params: unknown): void {
 	const p = params as {
 		text?: string;
 		filePath?: string;
+		cleared?: boolean;
+		modified?: boolean;
 		selection?: { start: { line: number }; end: { line: number }; isEmpty: boolean };
 	};
+	if (p.cleared) {
+		state = { filePath: null, cursorLine: null, selection: null };
+		renderWidget();
+		return;
+	}
 	if (!p.filePath || !p.selection) return;
 	state.filePath = p.filePath;
+	state.modified = p.modified;
 	state.cursorLine = p.selection.start.line;
 	state.selection = p.selection.isEmpty
 		? null
@@ -132,6 +147,7 @@ function renderEditorBlock(): string | null {
 	if (!state.filePath) return null;
 	const out = ["<editor>", `  <file>${state.filePath}</file>`];
 	if (state.cursorLine !== null) out.push(`  <cursor>line ${state.cursorLine + 1}</cursor>`);
+	if (state.modified) out.push("  <buffer_modified>Unsaved changes. Use read_editor_buffer for current editor text; read and build commands see disk.</buffer_modified>");
 	if (state.selection) {
 		const lines = state.selection.text.split("\n");
 		const text =
@@ -234,6 +250,8 @@ async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext): Pro
 	next.onNotification = (method, params) => {
 		if (method === "review_resolved") {
 			reviews.onNotification(next, params);
+		} else if (method === "walkthrough_changed") {
+			if (client === next) walkthrough?.update(params);
 		} else {
 			onNotification(method, params);
 		}
@@ -242,6 +260,7 @@ async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext): Pro
 		if (client === next) {
 			client = null;
 			reviews.disconnect(next);
+			syncTools(null);
 			resetState();
 			renderWidget();
 			ui?.notify("IDE disconnected; pending reviews were cancelled", "warning");
@@ -254,6 +273,7 @@ async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext): Pro
 		return null;
 	}
 	client = next;
+	syncTools(next);
 	setStickyLockfile(lockfile);
 	renderWidget();
 	return next;
@@ -305,9 +325,15 @@ async function autoConnect(ctx: ExtensionContext, options: { preferSticky: boole
 }
 
 export default function (pi: ExtensionAPI) {
+	walkthrough = new Walkthrough(pi);
 	registerReviewTools(pi, reviews, () => client);
+	registerNavigationTools(pi, () => client);
+	registerEditorBufferTool(pi, () => client);
+	registerLspTools(pi, reviews, () => client);
 
+	syncTools = createToolExposure(pi);
 	pi.on("session_start", async (event, ctx) => {
+		syncTools(client);
 		if (event.reason === "startup") {
 			await autoConnect(ctx, { preferSticky: false });
 		}
@@ -356,6 +382,8 @@ export default function (pi: ExtensionAPI) {
 		const blocks: string[] = [];
 		const editor = renderEditorBlock();
 		if (editor) blocks.push(editor);
+		const activeStop = walkthrough?.context();
+		if (activeStop) blocks.push(activeStop);
 		const pending = await reviews.context(latestUser?.timestamp);
 		if (pending) blocks.push(pending);
 		const diagnostics = await fetchDiagnosticsBlock();

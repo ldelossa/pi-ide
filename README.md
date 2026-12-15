@@ -1,9 +1,28 @@
 # pi-ide
 
-Connects a Pi coding-agent session to a running editor over a local
-WebSocket MCP server. It provides ambient editor context and stages
-`write`/`edit` changes for interactive review without blocking conversation.
-The legacy wire format remains compatible with Claude Code's editor integration.
+Connect Pi to your editor to review changes, walk through code, and ask questions about unsaved work.
+Pi runs in your terminal and talks to the editor over a local WebSocket.
+
+## What Pi adds to the Claude Code IDE protocol
+
+The baseline uses Claude Code's IDE conventions for selections, diagnostics and diff review.
+An editor that implements the original `openDiff` call can still show a proposal and return your decision when you save or close it.
+Pi keeps the conversation open while it waits.
+
+The [Neovim plugin](https://github.com/ldelossa/pi-ide.nvim) also advertises optional extensions through `tools/list`.
+Here are a few ways to use them:
+
+| Ask Pi | What happens in the editor |
+| --- | --- |
+| “Keep my changes in the draft, but simplify the last function.” | Pi reads the live proposal and revises the same diff tab, checking the draft revision first. |
+| “Show me where this error originates.” | Pi can reveal a file, line and column after your approval. |
+| “Walk me through the request path, one step at a time.” | You control the pace from Pi or Neovim. Each visited stop stays in the transcript. |
+| “Why does my unsaved change fail?” | Pi can read the loaded buffer without saving it or confusing it with the file on disk. |
+| “Find the callers of this function, then propose a rename.” | Pi queries your editor's language server and presents supported single-file edits for review. |
+
+Use current versions of both components for the full feature set.
+Pi uses its own discovery directory and authorization header, so you do not need Claude Code or its compatibility setting to use Pi.
+The optional extensions do not change the original `openDiff` protocol.
 
 ## Install
 
@@ -89,6 +108,73 @@ Older editors using `openDiff` still allow conversation, but cannot revise an ex
      contents still match the review snapshot. Rejection never writes the file.
 5. Session shutdown cancels pending reviews and closes the socket.
 
+### Tool availability
+
+The extension checks `tools/list` when connecting or switching editors.
+Pi hides optional navigation, live-buffer and LSP tools when disconnected or unsupported.
+Both walkthrough operations must be available to start a tour.
+LSP tools that stage proposals also require staged review support.
+The tool list stays stable as the cursor moves because queries can target any loaded file.
+
+The extension respects Pi's tool allowlist and does not toggle unrelated tools, `edit`, `write` or `read_ide_draft`.
+A disconnected session can still read recovered drafts.
+
+## Navigation and live buffers
+
+Ask Pi to show you a file location or walk you through several stops. A walkthrough
+moves only when you ask Pi to go next/back or use `:PiWalkNext`, `:PiWalkPrev`,
+or `:PiWalkEnd` in Neovim. A separate reveal and follow-up questions do not
+advance it. Each visited stop is recorded in the Pi transcript once.
+
+Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`):
+
+```json
+{
+  "pi-ide": {
+    "revealFile": "ask",
+    "walkthroughNotes": "chat"
+  }
+}
+```
+
+- `revealFile`: `ask` requires approval for each reveal or once for a whole tour.
+  `auto` allows navigation without asking. A repo cannot opt its users into auto.
+- `walkthroughNotes`: `chat` displays the notes in Pi. `editor` also requests an
+  optional non-focusable note in Neovim. `:PiWalkDismiss` closes it without moving.
+
+`read_editor_buffer` reads an already-loaded ordinary Neovim buffer, including
+unsaved text, on demand. The ambient dirty indicator tells Pi when that matters.
+Ordinary `read` and shell commands still see the saved file; nothing is auto-saved.
+
+## Language server tools
+
+Pi can use language servers already attached to open Neovim files. It does not start its own server.
+Use `lsp_servers` to discover operations, check readiness, or disambiguate servers with `server_id`.
+A server can be `initializing`, `indexing`, `ready`, or `unknown`.
+An empty result flagged `retryable` may be incomplete.
+A timeout is a separate failure, not evidence of indexing.
+
+Pi can do other work first or call `lsp_wait_ready` once with the same `path` and `server_id`.
+This cancellable tool checks only editor status, reports progress, and never repeats a semantic request.
+It waits up to `timeout_ms` (default 10000, maximum 30000) and returns `ready`, `unknown`, or `timeout`.
+`unknown` means the editor cannot establish readiness, not that indexing is complete.
+If a single retry is inconclusive, use text search or describe the limitation.
+
+| Family | Model tools |
+| --- | --- |
+| Navigation | `lsp_definition`, `lsp_declaration`, `lsp_type_definition`, `lsp_implementation`, `lsp_references`, `lsp_document_highlights` |
+| Discovery | `lsp_hover`, `lsp_document_symbols`, `lsp_workspace_symbols`, `lsp_incoming_calls`, `lsp_outgoing_calls`, `lsp_supertypes`, `lsp_subtypes`, `lsp_completion`, `lsp_signature_help` |
+| Editing | `lsp_prepare_rename`, `lsp_rename`, `lsp_code_actions`, `lsp_stage_code_action`, `lsp_format`, `lsp_range_format` |
+
+Input lines and UTF-8 byte columns are 1-based. Raw LSP result ranges are
+0-based and carry the server's position encoding. Queries return information
+without moving the editor. Reveal and walkthrough tools can use those results.
+
+Edits to the saved source file go through the existing diff review. A dirty
+source buffer must be saved explicitly before it can serve as an edit base.
+Multi-file edits and resource changes are returned for inspection only. The bridge
+never executes server commands, including commands embedded in code actions.
+
 ## Autoconnect
 
 Autoconnect saves a manual `/ide` step by connecting to the IDE automatically.
@@ -150,7 +236,7 @@ Path: `$PI_IDE_LOCK_DIR/<port>.lock` (default `~/.pi/ide/<port>.lock`).
 - Framing: JSON-RPC 2.0 in text frames. One message per frame.
 - Protocol: MCP `2024-11-05`. Subset only. `resources/*`, `prompts/*`,
   `logging/*`, and sampling are not used. Server-reported capabilities are
-  ignored by the client, which uses `tools/list` to detect staged review support.
+  ignored by the client, which uses `tools/list` to discover optional editor features.
   The protocol uses `initialize`, `notifications/initialized`, `tools/list`,
   and `tools/call`, plus the editor notifications below.
 
@@ -161,8 +247,11 @@ The editor must:
 1. Serve MCP on loopback. Write the lockfile on start, remove on shutdown.
 2. Authenticate the upgrade header against the lockfile's `authToken`.
 3. Implement `initialize`, `tools/list`, `tools/call`.
-4. Implement the tools below.
-5. Emit the notifications below.
+4. Support `openDiff` and `close_tab` for baseline review.
+5. Send `selection_changed` for cursor and selection context and provide `getDiagnostics` for diagnostics.
+
+Advertise only the optional tools you support.
+Pi discovers capabilities by tool name, not by editor name or version.
 
 ### Tool: `openDiff`
 
@@ -256,17 +345,67 @@ enter, and text change. Debounce locally (~100ms recommended).
 Lines and characters are zero-based. The extension renders line numbers as
 1-based.
 
+### Optional navigation, live-buffer, and LSP tools
+
+Current editors advertise each supported tool in `tools/list`. Paths are absolute;
+input positions use 1-based lines and UTF-8 byte columns.
+
+- `revealFile`: `path`, `line`, optional `column`. Returns `FILE_REVEALED`.
+- `startWalkthrough`: caller-owned `id`, `title`, 1–20 `stops` (reveal fields
+  and `note`), and `show_notes`. Opens stop one and returns `WALKTHROUGH_STARTED`.
+- `navigateWalkthrough`: `action` of `next`, `back`, or `end`. Returns
+  `WALKTHROUGH_MOVED` or `WALKTHROUGH_BOUNDARY`. Editors also offer local controls.
+- `readEditorBuffer`: `path`, optional 1-based `offset` and `limit`. Returns
+  a JSON text item with `path`, `modified`, `revision`, `offset`, `totalLines`,
+  `text`, and optional `nextOffset` and `clippedLine`. Only reads loaded normal buffers.
+  Complete pages include their terminating LF when present and can be concatenated if the revision is unchanged.
+  A clipped line is incomplete; `nextOffset` points to the following line.
+- `lspRequest`: typed `operation`, source `path`, optional `server_id`, and
+  method-specific point, range, or query fields. Returns a JSON text item with
+  `result` and, for a selected server, `server` and optionally `positionEncoding`.
+  The `servers` operation returns entries with `id`, `name`, `operations`, optional `readiness` and optional `progress` (task title).
+  Pi implements `lsp_wait_ready` by checking these entries, so editors need no separate wait RPC.
+  Replies marked `retryable: true` may be incomplete and are never staged.
+  Language-server timeouts carry JSON-RPC error data with `reason: "timeout"`, `retryable: true` and `server`.
+  Edit operations return `no_edit`, `inspect_only`, or `stage` with the source
+  path, SHA-256 of its verified saved text, and LSP text edits. Editors do not
+  apply the returned edits.
+
+`walkthrough_changed` goes only to the connection that started the walkthrough.
+It reports `id`, `title`, 1-based `index`, `total`, the stop's location and note,
+and whether the note was actually shown (`noteShown`). Ending sends
+`{ id, ended: true }`. A disconnect clears the tour.
+
+The `selection_changed` notification may additionally carry `modified` for an
+ordinary buffer or send `{ cleared: true }` when no file is active.
+
 ## Reference editor implementation
 
 Neovim: `pi-ide.nvim`. Implements the editor-side contract, including diffs,
 diagnostics, and selection notifications.
 
+## Protocol contracts
+
+[Tool inputs](protocol/inputs.schema.json) and [payloads](protocol/payloads.schema.json) are JSON Schema draft-07 definition libraries.
+Select a definition by editor tool or notification name, for example `#/definitions/startWalkthrough`.
+For responses, validate `content` first and then validate the ordered text strings as an array for marker-based methods.
+For `getDiagnostics`, `getOpenEditorTabs`, `readEditorBuffer` and `lspRequest`, decode the single JSON text item instead.
+Validate a proposed LSP edit's `result` against `editResult` and a timeout's error data against `timeout`.
+These schemas are tested against the reference editor, not loaded at runtime.
+Keep semantic checks such as source hashes, revisions, byte limits and permissions in the implementations.
+
 ## Development
 
 ```bash
 npm run check
-PI_IDE_NVIM_DIR=/path/to/pi-ide.nvim node --test test/review.test.mjs
+PI_IDE_NVIM_DIR=/path/to/pi-ide.nvim npm test
+# Run one suite:
+PI_IDE_NVIM_DIR=/path/to/pi-ide.nvim node --test test/protocol.test.mjs
 ```
 
-The integration test runs Pi-Bolt and headless Neovim against a local model fixture.
+Run `npm test` without editor paths for the standalone checks.
+The suites cover protocol contracts, tool visibility, reviews, navigation, buffers, LSP operations, readiness and installed language servers.
+Missing optional language servers are reported as skipped subtests.
+
+The integration suite runs Pi-Bolt and headless Neovim with local model and language-server fixtures.
 Set `PI_IDE_LEGACY_NVIM_DIR` to a checkout predating staged reviews to also test the legacy fallback.

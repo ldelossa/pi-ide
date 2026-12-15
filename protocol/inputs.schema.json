@@ -1,0 +1,94 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Pi IDE tools/call arguments, indexed by editor tool name",
+  "definitions": {
+    "openDiff": {
+      "type": "object", "additionalProperties": false,
+      "required": ["old_file_path", "new_file_path", "new_file_contents", "tab_name"],
+      "properties": {
+        "old_file_path": { "type": "string" }, "new_file_path": { "type": "string" },
+        "new_file_contents": { "type": "string" }, "tab_name": { "type": "string" }
+      }
+    },
+    "openReview": {
+      "type": "object", "additionalProperties": false,
+      "required": ["old_file_path", "new_file_path", "new_file_contents", "tab_name", "old_file_contents"],
+      "properties": {
+        "old_file_path": { "type": "string" }, "new_file_path": { "type": "string" },
+        "old_file_contents": { "type": "string" }, "new_file_contents": { "type": "string" },
+        "tab_name": { "type": "string" }
+      }
+    },
+    "getReviewDraft": {
+      "type": "object", "additionalProperties": false, "required": ["tab_name"],
+      "properties": { "tab_name": { "type": "string" } }
+    },
+    "updateDiff": {
+      "type": "object", "additionalProperties": false, "required": ["tab_name", "new_file_contents"],
+      "properties": {
+        "tab_name": { "type": "string" }, "new_file_contents": { "type": "string" },
+        "expected_revision": { "type": "string" }
+      }
+    },
+    "close_tab": {
+      "type": "object", "additionalProperties": false, "required": ["tab_name"],
+      "properties": { "tab_name": { "type": "string" } }
+    },
+    "getDiagnostics": {
+      "type": "object", "additionalProperties": false,
+      "properties": { "uri": { "type": "string" } }
+    },
+    "getOpenEditorTabs": { "type": "object", "additionalProperties": false, "properties": {} },
+    "revealFile": {
+      "type": "object", "additionalProperties": false, "required": ["path", "line"],
+      "properties": {
+        "path": { "type": "string" }, "line": { "type": "integer", "minimum": 1 },
+        "column": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "startWalkthrough": {
+      "type": "object", "additionalProperties": false, "required": ["id", "title", "show_notes", "stops"],
+      "properties": {
+        "id": { "type": "string" }, "title": { "type": "string" }, "show_notes": { "type": "boolean" },
+        "stops": {
+          "type": "array", "minItems": 1, "maxItems": 20,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["path", "line", "note"],
+            "properties": {
+              "path": { "type": "string" }, "line": { "type": "integer", "minimum": 1 },
+              "column": { "type": "integer", "minimum": 1 }, "note": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "navigateWalkthrough": {
+      "type": "object", "additionalProperties": false, "required": ["action"],
+      "properties": { "action": { "type": "string", "enum": ["next", "back", "end"] } }
+    },
+    "readEditorBuffer": {
+      "type": "object", "additionalProperties": false, "required": ["path"],
+      "properties": {
+        "path": { "type": "string" }, "offset": { "type": "integer", "minimum": 1 },
+        "limit": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "lspRequest": {
+      "type": "object", "additionalProperties": false, "required": ["operation", "path"],
+      "properties": {
+        "operation": { "type": "string", "enum": [
+          "code_actions", "completion", "declaration", "definition", "document_highlights",
+          "document_symbols", "format", "hover", "implementation", "incoming_calls", "outgoing_calls",
+          "prepare_rename", "range_format", "references", "rename", "servers", "signature_help",
+          "stage_code_action", "subtypes", "supertypes", "type_definition", "workspace_symbols"
+        ] },
+        "path": { "type": "string" }, "server_id": { "type": "integer", "minimum": 1 },
+        "line": { "type": "integer", "minimum": 1 }, "column": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 }, "end_column": { "type": "integer", "minimum": 1 },
+        "include_declaration": { "type": "boolean" }, "query": { "type": "string" },
+        "new_name": { "type": "string" }, "item": { "type": "integer", "minimum": 1 },
+        "action_id": { "type": "string" }
+      }
+    }
+  }
+}

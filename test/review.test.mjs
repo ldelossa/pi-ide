@@ -1,162 +1,9 @@
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
-import { IdeClient } from "../client.ts";
-
-const exec = promisify(execFile);
-const plugin = process.env.PI_IDE_NVIM_DIR;
-const legacy = process.env.PI_IDE_LEGACY_NVIM_DIR;
-const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
-const nvimBin = process.env.NVIM_BIN || "nvim";
-const piBin = process.env.PI_BIN || "pi-bolt";
-
-async function setup(t, pluginDir) {
-	const root = await mkdtemp(join(tmpdir(), "pi-ide-test-"));
-	const workspace = join(root, "workspace");
-	const agentDir = join(root, "agent");
-	const lockDir = join(root, "locks");
-	const socket = join(root, "nvim.sock");
-	await Promise.all([mkdir(workspace), mkdir(agentDir), mkdir(lockDir)]);
-	const env = { ...process.env, PI_IDE_LOCK_DIR: lockDir, PI_OFFLINE: "1" };
-	delete env.NVIM;
-	const nvim = spawn(nvimBin, ["--headless", "-u", "NONE", "-i", "NONE", "--listen", socket,
-		"--cmd", `let &runtimepath = ${JSON.stringify(resolve(pluginDir))} . ',' . &runtimepath`,
-		"+lua require('pi-ide').start(); assert(require('pi-ide').state.running); io.stdout:write('READY\\n'); io.stdout:flush()",
-	], { cwd: workspace, env });
-	let nvimStderr = "";
-	nvim.stderr.on("data", (data) => { nvimStderr += data; });
-	const remote = async (lua) => {
-		const { stdout, stderr } = await exec(nvimBin, ["--server", socket, "--remote-expr", `luaeval(${JSON.stringify(lua)})`], { timeout: 5000 });
-		return (stdout || stderr).trim();
-	};
-	const runLua = (lua) => remote(`(function() ${lua}; return 'ok' end)()`);
-	let pi;
-	let server;
-	t.after(async () => {
-		if (pi && pi.exitCode === null && pi.signalCode === null) {
-			pi.kill();
-			await once(pi, "exit");
-		}
-		if (nvim.exitCode === null && nvim.signalCode === null) {
-			nvim.kill();
-			await once(nvim, "exit");
-		}
-		if (server?.listening) {
-			server.closeAllConnections();
-			server.close();
-		}
-		await rm(root, { recursive: true, force: true });
-	});
-	const ready = await Promise.race([
-		once(createInterface({ input: nvim.stdout }), "line").then(([line]) => line),
-		once(nvim, "exit").then(() => nvimStderr),
-	]);
-	assert.equal(ready, "READY");
-
-	const replies = [];
-	const requests = [];
-	let serverError;
-	server = createServer(async (req, res) => {
-		try {
-			const chunks = [];
-			for await (const chunk of req) chunks.push(chunk);
-			const body = JSON.parse(Buffer.concat(chunks).toString());
-			requests.push(body);
-			const next = replies.shift();
-			assert.ok(next, "Unexpected model request");
-			if (next.sees) assert.ok(body.messages.some((m) => JSON.stringify(m).includes(next.sees)), `Missing context: ${next.sees}`);
-			if (next.tool) assert.ok(body.tools.some(({ function: fn }) => fn?.name === next.tool));
-			await next.before?.();
-			const sequence = requests.length;
-			const delta = next.tool ? {
-				tool_calls: [{ index: 0, id: `call_${sequence}`, type: "function", function: { name: next.tool, arguments: JSON.stringify(next.args) } }],
-			} : { content: next.text };
-			const event = (delta, finish_reason) => `data: ${JSON.stringify({ id: `chatcmpl-${sequence}`, model: "fixture", object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
-			res.writeHead(200, { "Content-Type": "text/event-stream" });
-			res.end(event({ role: "assistant", ...delta }, null) + event({}, next.tool ? "tool_calls" : "stop") + "data: [DONE]\n\n");
-		} catch (error) {
-			serverError = error;
-			res.writeHead(400);
-			res.end(String(error));
-		}
-	});
-	server.listen(0, "127.0.0.1");
-	await once(server, "listening");
-	await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { "review-test": {
-		api: "openai-completions", apiKey: "local-fixture", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, models: [{ id: "fixture" }],
-	} } }));
-	pi = spawn(piBin, ["--mode", "rpc", "--provider", "review-test", "--model", "fixture", "--agent-dir", agentDir,
-		"--no-session", "--no-context-files", "--no-extensions", "--no-approve", "-e", extension,
-	], { cwd: workspace, env });
-	let piStderr = "";
-	pi.stderr.on("data", (data) => { piStderr += data; });
-	const records = [];
-	const stream = createInterface({ input: pi.stdout });
-	stream.on("line", (line) => {
-		try { records.push(JSON.parse(line)); } catch { piStderr += line + "\n"; }
-	});
-	function waitFor(match, start = 0) {
-		return new Promise((resolve, reject) => {
-			function cleanup() {
-				clearTimeout(timer);
-				stream.off("line", check);
-				pi.off("exit", exited);
-			}
-			function check() {
-				const record = records.slice(start).find(match);
-				if (record) { cleanup(); resolve(record); }
-			}
-			function exited() { cleanup(); reject(new Error(`Pi exited: ${piStderr}`)); }
-			const timer = setTimeout(() => {
-				cleanup();
-				reject(serverError ?? new Error(`Pi timed out. stderr: ${piStderr}\nNeovim: ${nvimStderr}\n${JSON.stringify(records.slice(start)).slice(-7000)}`));
-			}, 5500);
-			stream.on("line", check);
-			pi.once("exit", exited);
-			check();
-		});
-	}
-	let sequence = 0;
-	async function prompt(message, ...scriptedResponses) {
-		const start = records.length;
-		const id = String(++sequence);
-		replies.push(...scriptedResponses);
-		pi.stdin.write(JSON.stringify({ type: "prompt", id, message }) + "\n");
-		const response = await waitFor((r) => r.type === "response" && r.id === id, start);
-		assert.ok(response.success, JSON.stringify(response));
-		await waitFor((r) => r.type === "agent_settled", start);
-		if (serverError) throw serverError;
-		assert.equal(replies.length, 0, JSON.stringify(records.slice(start)));
-		return records.slice(start);
-	}
-	const notification = (substring) => waitFor((r) => r.type === "extension_ui_request" && r.method === "notify" && r.message?.includes(substring));
-	const handledDialogs = new Set();
-	const takeDialog = async () => {
-		const dialog = await waitFor((r) => r.type === "extension_ui_request" && r.method === "select" && !handledDialogs.has(r.id));
-		handledDialogs.add(dialog.id);
-		return (value) => {
-			assert.ok(dialog.options.includes(value));
-			pi.stdin.write(JSON.stringify({ type: "extension_ui_response", id: dialog.id, value }) + "\n");
-		};
-	};
-	const write = (path, content) => ({ tool: "write", args: { path, content } });
-	const edit = (path, oldText, newText) => ({ tool: "edit", args: { path, edits: [{ oldText, newText }] } });
-	const toolResult = (records, type = "tool_execution_end") => records.find((r) => r.type === type);
-	return { workspace, lockDir, remote, runLua, prompt, notification, takeDialog, write, edit, toolResult, pi };
-}
-
-const tabs = "#vim.api.nvim_list_tabpages()";
-const draftBuf = "vim.api.nvim_get_current_buf()";
-const draftLine = "(vim.api.nvim_buf_get_lines(0, 0, 1, false))[1]";
-const ack = { text: "Finished responding while review is open." };
+import { setup, plugin, legacy, tabs, draftBuf, draftLine, ack, connectIde } from "./helpers/environment.mjs";
 
 test("Pi and Neovim: chat, revise in place, accept, reject, and protect concurrent changes", { skip: !plugin, timeout: 30000 }, async (t) => {
 	const { workspace, remote, runLua, prompt, notification, write, edit, toolResult, pi } = await setup(t, plugin);
@@ -339,11 +186,7 @@ test("live draft conflicts ask for consent and late revisions cannot revive a fi
 
 test("updated Neovim still serves the blocking openDiff protocol", { skip: !plugin, timeout: 15000 }, async (t) => {
 	const { workspace, lockDir, remote, runLua } = await setup(t, plugin);
-	const [lock] = await readdir(lockDir);
-	const lockfile = JSON.parse(await readFile(join(lockDir, lock), "utf8"));
-	const ide = new IdeClient({ ...lockfile, port: Number.parseInt(lock, 10) });
-	t.after(() => ide.close());
-	await ide.connect();
+	const ide = await connectIde(t, lockDir);
 	const path = join(workspace, "classic.txt");
 	await writeFile(path, "old\n");
 	let replied = false;
