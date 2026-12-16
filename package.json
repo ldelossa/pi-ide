@@ -12,6 +12,8 @@
 		"client.ts",
 		"index.ts",
 		"editor-tools.ts",
+		"review-range.ts",
+		"code-review.ts",
 		"walkthrough-panel.ts",
 		"walkthrough-prefetch.ts",
 		"lsp-tools.ts",

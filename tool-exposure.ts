@@ -8,6 +8,8 @@ function available(client: IdeClient | null) {
 	const walkthrough = supports("startWalkthrough") && supports("navigateWalkthrough");
 	const lsp = supports("lspRequest");
 	return new Map<string, boolean>([
+		["start_code_review", supports("codeReview")],
+		["navigate_code_review", supports("codeReview")],
 		["reveal_file", supports("revealFile")],
 		["read_editor_buffer", supports("readEditorBuffer")],
 		["start_walkthrough", walkthrough],
@@ -23,6 +25,7 @@ export function editorCapabilities(client: IdeClient | null, activeNames: string
 	const supported = available(client);
 	const usable = (name: string) => active.has(name) && supported.get(name);
 	const capabilities: string[] = [];
+	if (usable("start_code_review") && usable("navigate_code_review")) capabilities.push("code_review");
 	if (usable("start_walkthrough") && usable("navigate_walkthrough")) capabilities.push("walkthrough");
 	if (usable("reveal_file")) capabilities.push("reveal_file");
 	if (usable("read_editor_buffer")) capabilities.push("read_editor_buffer");
@@ -66,7 +69,8 @@ export function createToolExposure(pi: Pick<ExtensionAPI, "getActiveTools" | "se
 		// A restricted session must not offer a tour it cannot navigate.
 		const canMove = active.has("navigate_walkthrough") || hidden.has("navigate_walkthrough");
 		for (const [name, enabled] of available(client)) {
-			expose(name, enabled && (name !== "start_walkthrough" || canMove));
+			const canReview = active.has("read") && (active.has("navigate_code_review") || hidden.has("navigate_code_review"));
+			expose(name, enabled && (name !== "start_walkthrough" || canMove) && (name !== "start_code_review" || canReview));
 		}
 		if (changed) pi.setActiveTools([...active]);
 	};

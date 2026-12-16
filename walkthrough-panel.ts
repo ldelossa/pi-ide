@@ -2,12 +2,12 @@ import { basename } from "node:path";
 import { getMarkdownTheme, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Key, Markdown, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-type Position = { index: number; total: number; path: string; line: number };
+type Position = { kind?: string; index: number; total: number; path: string; line: number };
 const key = "pi-ide.walkthrough";
 const spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 function heading(stop: Position): string {
-	return `Stop ${stop.index}/${stop.total} · ${basename(stop.path).replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}:${stop.line}`;
+	return `${stop.kind ?? "Stop"} ${stop.index}/${stop.total} · ${basename(stop.path).replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}:${stop.line}`;
 }
 
 function markdown(answer: string): Markdown {
@@ -41,7 +41,7 @@ export function showPosition(ui: ExtensionUIContext, stop?: Position, answer?: s
 				const lines = body?.render(content) ?? [];
 				const clipped = lines.length + 1 > limit;
 				const room = content - visibleWidth(suffix);
-				const label = room > `Stop ${stop.index}/${stop.total}`.length
+				const label = room > `${stop.kind ?? "Stop"} ${stop.index}/${stop.total}`.length
 					? truncateToWidth(title, room) + suffix : truncateToWidth(title, content);
 				const result = [`${rail} ${theme.bold(theme.fg("accent", label))}`];
 				if (limit < 2) return result;

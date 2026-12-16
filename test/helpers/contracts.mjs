@@ -17,7 +17,7 @@ function validate(group, name, value) {
 export const input = (name, args) => validate("inputs", name, args);
 export const payload = (name, value) => validate("payloads", name, value);
 
-const jsonTools = new Set(["lspRequest", "readEditorBuffer", "getDiagnostics", "getOpenEditorTabs"]);
+const jsonTools = new Set(["codeReview", "lspRequest", "readEditorBuffer", "getDiagnostics", "getOpenEditorTabs"]);
 export function decode(name, reply) {
 	const items = payload("content", reply.content).map((item) => item.text);
 	if (!jsonTools.has(name)) return payload(name, items);

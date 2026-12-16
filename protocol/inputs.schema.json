@@ -2,6 +2,14 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Pi IDE tools/call arguments, indexed by editor tool name",
   "definitions": {
+    "codeReview": {
+      "type": "object", "additionalProperties": false, "required": ["action"],
+      "properties": {
+        "action": { "enum": ["start", "status", "jump", "next", "back", "overview", "mark", "note", "end"] },
+        "id": { "type": "string" }, "range": { "type": "object" }, "note": { "type": "string" },
+        "revision": { "type": "integer", "minimum": 0 }, "index": { "type": "integer", "minimum": 1 }
+      }
+    },
     "openDiff": {
       "type": "object", "additionalProperties": false,
       "required": ["old_file_path", "new_file_path", "new_file_contents", "tab_name"],

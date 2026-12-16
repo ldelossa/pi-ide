@@ -8,6 +8,7 @@ import {
 import { IdeClient, isPidAlive, isPortListening, listLockfiles, type Lockfile, matchesCwd } from "./client.ts";
 import { registerReviewTools, Reviews } from "./reviews.ts";
 import { navigationSettings, registerEditorBufferTool, registerNavigationTools, Walkthrough } from "./editor-tools.ts";
+import { CodeReview } from "./code-review.ts";
 import { registerLspTools } from "./lsp-tools.ts";
 import { createToolExposure, editorCapabilities, presentationGuidance } from "./tool-exposure.ts";
 
@@ -76,6 +77,7 @@ let state: EditorState = { filePath: null, cursorLine: null, selection: null };
 let ui: ExtensionUIContext | null = null;
 const reviews = new Reviews(renderWidget);
 let walkthrough: Walkthrough | undefined;
+let codeReview: CodeReview | undefined;
 let syncTools: ReturnType<typeof createToolExposure>;
 
 function disconnectFromIde(ctx: ExtensionContext): void {
@@ -96,6 +98,7 @@ function closeConnection(ctx: ExtensionContext): void {
 }
 
 function resetState(ctx: ExtensionContext): void {
+	codeReview?.reset();
 	walkthrough?.disconnect(ctx);
 	state = { filePath: null, cursorLine: null, selection: null };
 }
@@ -115,7 +118,7 @@ function renderWidget(): void {
 	} else {
 		body = ideName;
 	}
-	const status = walkthrough?.status();
+	const status = codeReview?.status() ?? walkthrough?.status();
 	if (status) body += " · " + status;
 	const pending = reviews.size;
 	ui.setWidget(WIDGET_KEY, [pending ? `${body} · ${pending} IDE review${pending === 1 ? "" : "s"}` : body]);
@@ -252,6 +255,9 @@ async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext): Pro
 	next.onNotification = (method, params) => {
 		if (method === "review_resolved") {
 			reviews.onNotification(next, params);
+		} else if (method === "code_review_changed" && client === next) {
+			codeReview?.update(params);
+			renderWidget();
 		} else if (method === "walkthrough_changed") {
 			if (client === next) walkthrough?.onNotification(params, ctx);
 		} else if (method === "walkthrough_explain") {
@@ -334,6 +340,7 @@ export default function (pi: ExtensionAPI) {
 	registerNavigationTools(pi, () => client, walkthrough);
 	registerEditorBufferTool(pi, () => client);
 	registerLspTools(pi, reviews, () => client);
+	codeReview = new CodeReview(pi, () => client, () => Boolean(reviews.size || walkthrough?.status()));
 
 	syncTools = createToolExposure(pi);
 	pi.on("session_start", async (event, ctx) => {
@@ -399,7 +406,9 @@ export default function (pi: ExtensionAPI) {
 
 	pi.registerCommand("ide-answer", {
 		description: "Read the complete cached walkthrough explanation without a model request.",
-		async handler(_args, ctx) { await walkthrough?.showCached(ctx); },
+		async handler(_args, ctx) {
+			if (!await codeReview?.readAnswer(ctx)) await walkthrough?.showCached(ctx);
+		},
 	});
 
 	pi.on("input", () => walkthrough?.onUserInput());
@@ -407,7 +416,10 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_end", (event, ctx) => walkthrough?.onAgentEnd(event, ctx));
 	pi.on("agent_settled", (event, ctx) => walkthrough?.onAgentSettled(event.aborted, ctx));
 
-	pi.on("model_select", () => walkthrough?.stopPrefetch());
+	pi.on("model_select", () => {
+		walkthrough?.stopPrefetch();
+		codeReview?.modelChanged();
+	});
 	pi.on("before_agent_start", async (event) => {
 		walkthrough?.pausePrefetch();
 		const guidance = presentationGuidance(editorCapabilities(client, pi.getActiveTools()));
@@ -434,6 +446,8 @@ export default function (pi: ExtensionAPI) {
 		walkthrough?.capture(client);
 		const activeStop = walkthrough?.context();
 		if (activeStop) blocks.push(activeStop);
+		const review = codeReview?.context();
+		if (review) blocks.push(review);
 		const pending = await reviews.context(latestUser?.timestamp);
 		if (pending) blocks.push(pending);
 		const diagnostics = await fetchDiagnosticsBlock();

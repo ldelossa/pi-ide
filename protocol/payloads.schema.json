@@ -2,6 +2,21 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Pi IDE decoded responses, notification params and shared types",
   "definitions": {
+    "codeReview": {
+      "anyOf": [
+        { "$ref": "#/definitions/code_review_changed" },
+        { "type": "object", "required": ["shown"], "properties": { "shown": { "type": "boolean" } } },
+        { "type": "object", "required": ["ended"], "properties": { "ended": { "const": true } } }
+      ]
+    },
+    "code_review_changed": {
+      "type": "object", "required": ["id", "revision", "index", "commit", "overview", "reviewed", "ended"],
+      "properties": {
+        "id": { "type": "string" }, "revision": { "type": "integer", "minimum": 0 },
+        "index": { "type": "integer", "minimum": 0 }, "commit": { "type": "integer", "minimum": 1 },
+        "overview": { "type": "boolean" }, "reviewed": { "type": "integer", "minimum": 0 }, "ended": { "type": "boolean" }
+      }
+    },
     "position": {
       "type": "object", "required": ["line", "character"],
       "properties": { "line": { "type": "integer", "minimum": 0 }, "character": { "type": "integer", "minimum": 0 } }

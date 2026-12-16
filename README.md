@@ -220,6 +220,50 @@ While a peek has focus, the ambient file and unsaved-change flag refer to its so
 Long lines can be read in chunks using the returned `continuation` token.
 Ordinary `read` and shell commands still see the saved file; nothing is auto-saved.
 
+## Local commit review (prototype)
+
+With both development extensions loaded, start Pi and Neovim in the same clean Git checkout.
+Try this in a disposable clone of a trusted project first.
+Use `/ide-review BASE HEAD`, for example `/ide-review main topic`, or ask Pi to review that local range with `start_code_review`.
+The base is excluded and must be an ancestor of the head.
+Pi pins the commits and compares each one with its own parent, without fetching or publishing anything.
+
+**This changes your current checkout, including other tabs and terminals using it.**
+After one confirmation, the overview opens in a new tab without switching HEAD.
+Selecting a hunk at a different revision switches to that commit in detached HEAD mode.
+Use this as a read-only session: do not edit, run builds or change branches during review.
+Dirty files, untracked files, modified ordinary buffers, pending edit reviews or an unexpected HEAD can block a transition.
+The prototype never force-switches, stashes or discards changes.
+
+| In the review tree | Action |
+| --- | --- |
+| `j` / `k`, then `Enter` | Browse rows, then open a commit, file or hunk. In overview, commit rows preview only. In the diff, selecting a commit resumes its last hunk. |
+| `]h` / `[h` | Next / previous hunk, including across commits |
+| `m` | Toggle reviewed for the active hunk. Visits alone do not mark it. |
+| `O` | Show the overview or return to the selected hunk |
+| `Ctrl-w l` / `Ctrl-w h` | Explore the real source buffer / return to the tree |
+| `Q` | End and restore the original branch or detached commit |
+
+From a source window use `:PiReview next`, `:PiReview back`, `:PiReview jump 3`, `:PiReview mark`, `:PiReview overview` or `:PiReview end`.
+Pi supports the same actions via `/ide-review`, plus `status` and `explain`.
+`navigate_code_review` exposes navigation to Pi for explicit requests.
+Changes are highlighted only for the active hunk. Removed lines are virtual, and deleted files use a read-only parent patch.
+
+After a short pause, Pi sends the selected hunk, path and commit subject to the selected model for an inline note and a longer explanation above the Pi prompt.
+This uses quota. Returning to an explained hunk reuses its session cache.
+Use `/ide-answer` to read the full answer or `/ide-review explain` to regenerate it.
+Navigation still works without successful model responses.
+
+End with `Q` before closing the editor.
+Disconnect attempts a safe restore; if blocked, resolve the changes yourself and use `:PiReview end` again.
+If the editor exits unexpectedly, inspect `git status` and restore the original branch or commit manually.
+Marks and answers are not persisted.
+
+This first pass supports local linear ranges of up to 30 nonempty commits and 512 KiB of UTF-8 text patches.
+Merges, binary files, submodules, symlink changes, and files without text hunks are unsupported. Renames appear as deletion and addition.
+Use a recent Git that supports `--no-lazy-fetch` and `switch --no-overwrite-ignore`.
+There are no remote PR actions or background requests for unvisited hunks.
+
 ## Language server tools
 
 Pi can use language servers already attached to open Neovim files. It does not start its own server.

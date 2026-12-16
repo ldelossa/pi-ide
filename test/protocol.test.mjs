@@ -82,6 +82,7 @@ test("reference Neovim advertises the contract and exchanges conforming results 
 		exercised.add(name);
 		return decode(name, await ide.callTool(name, input(name, args), 6500));
 	}
+	assert.deepEqual(await call("codeReview", { action: "status" }), { ended: true });
 	const path = join(workspace, "contract.txt");
 	const source = "🚀 target\n";
 	await writeFile(path, source);
