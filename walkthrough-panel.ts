@@ -1,9 +1,10 @@
 import { basename } from "node:path";
 import { getMarkdownTheme, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { Key, Markdown, matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
+import { Key, Markdown, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 type Position = { index: number; total: number; path: string; line: number };
 const key = "pi-ide.walkthrough";
+const spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 function heading(stop: Position): string {
 	return `Stop ${stop.index}/${stop.total} · ${basename(stop.path).replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}:${stop.line}`;
@@ -18,19 +19,31 @@ export function showPosition(ui: ExtensionUIContext, stop?: Position, answer?: s
 	if (!stop) return ui.setWidget(key, undefined);
 	ui.setWidget(key, (tui, theme) => {
 		const body = answer ? markdown(answer) : undefined;
+		const loading = preparing && !body;
+		const title = heading(stop);
+		const suffix = loading ? " · Generating" : body ? " · cached" : "";
+		let frame = 0;
+		// Pi disposes the previous widget on replacement, removal or UI reset.
+		const timer = loading ? setInterval(() => {
+			frame = (frame + 1) % spinner.length;
+			tui.requestRender();
+		}, 100) : undefined;
+		timer?.unref();
 		return {
+			dispose: () => clearInterval(timer),
 			invalidate: () => body?.invalidate(),
 			render(width) {
-				// An accent rail sets the walkthrough apart from the transcript
-				// without any manual border width accounting.
-				const rail = theme.fg("accent", "│");
-				const content = Math.max(1, width - 2);
+				const rail = theme.fg("accent", loading ? spinner[frame] : "│");
+				if (width < 3) return [width > 0 ? rail : ""];
+				const content = width - 2;
 				// Give the complete explanation room before falling back to the reader.
 				const limit = Math.max(1, tui.terminal.rows - 11);
 				const lines = body?.render(content) ?? [];
 				const clipped = lines.length + 1 > limit;
-				const label = heading(stop) + (body ? " · cached" : preparing ? " · preparing explanation…" : "");
-				const result = [`${rail} ${theme.bold(theme.fg("accent", truncateToWidth(label, content)))}`];
+				const room = content - visibleWidth(suffix);
+				const label = room > `Stop ${stop.index}/${stop.total}`.length
+					? truncateToWidth(title, room) + suffix : truncateToWidth(title, content);
+				const result = [`${rail} ${theme.bold(theme.fg("accent", label))}`];
 				if (limit < 2) return result;
 				result.push(...lines.slice(0, limit - (clipped ? 2 : 1)).map((line) => `${rail} ${line}`));
 				if (clipped) result.push(`${rail} ${theme.fg("muted", truncateToWidth("/ide-answer · full explanation", content))}`);

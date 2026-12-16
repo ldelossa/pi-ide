@@ -131,7 +131,8 @@ Choosing the IDE does not authorize file navigation or edits.
 While the model prepares a walkthrough, the tool row shows the title and the stop being drafted.
 Pi waits for the complete list before asking for approval so you can see every location.
 Starting a walkthrough opens the first stop and begins its explanation immediately.
-With prefetch enabled and the editor note visible, Pi shows “preparing explanation…” above the prompt, then replaces it with the answer without repeating it in chat.
+With prefetch enabled and the editor note visible, a spinner replaces the panel’s left rail while Pi generates the explanation.
+When the answer is ready, the rail returns and the explanation appears above the prompt without repeating it in chat.
 Otherwise, Pi explains the first stop in chat.
 Ask Pi to go next, back, or directly to a numbered stop.
 Only Pi can create or replace a tour.

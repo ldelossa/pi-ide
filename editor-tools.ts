@@ -350,10 +350,7 @@ export class Walkthrough {
 		const { stop, explicit } = this.waiting;
 		this.waiting = undefined;
 		if (stop !== this.active || (!explicit && this.answers.has(stop.index))) return;
-		if (!explicit && stop.noteShown && this.prefetch?.id === stop.id && this.prefetch.prioritize(stop.index)) {
-			if (this.panel) showPosition(this.panel, stop, undefined, true);
-			return;
-		}
+		if (!explicit && stop.noteShown && this.prefetch?.id === stop.id && this.prefetch.prioritize(stop.index)) return;
 		this.pausePrefetch();
 		const requestId = explicit ? undefined : randomUUID();
 		this.explaining = { id: stop.id, index: stop.index, requestId };
@@ -458,7 +455,7 @@ export class Walkthrough {
 			if (!value.peekVisible) this.clearPanel();
 			else if (ctx.hasUI) {
 				this.panel = ctx.ui;
-				showPosition(ctx.ui, this.active, this.answers.get(value.index));
+				showPosition(ctx.ui, this.active, this.answers.get(value.index), !!this.prefetch && !this.explaining);
 			}
 			this.changed();
 			return;
@@ -491,7 +488,8 @@ export class Walkthrough {
 		const cached = this.answers.get(stop.index);
 		if (ctx.hasUI && (stop.noteShown || cached)) {
 			this.panel = ctx.ui;
-			showPosition(ctx.ui, stop, cached);
+			// Show the wait immediately, but keep priority changes debounced.
+			showPosition(ctx.ui, stop, cached, editor && !!this.prefetch);
 		} else {
 			this.clearPanel();
 		}

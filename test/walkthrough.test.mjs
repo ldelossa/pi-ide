@@ -4,13 +4,14 @@ import { setImmediate as drain } from "node:timers/promises";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Walkthrough } from "../editor-tools.ts";
+import { showPosition } from "../walkthrough-panel.ts";
 
 const stop = (index, id = "tour") => ({
 	id, title: "RX", index, total: 10, path: "/src/rx.c", line: index, note: `Note ${index}`, noteShown: true, origin: "editor",
 });
 
 function fixture(t) {
-	t.mock.timers.enable({ apis: ["setTimeout"] });
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 	const visits = [], turns = [], chat = [];
 	const ui = { setWidget(key, widget) { this.widget = widget; } };
 	const walk = new Walkthrough({
@@ -80,6 +81,44 @@ test("peek visits are session-only; the cached panel and local reader do not rep
 	walk.reset();
 });
 
+function mountPanel(ui) {
+	let widget;
+	const tui = { terminal: { rows: 30 }, renders: 0, requestRender() { this.renders++; } };
+	const theme = { fg: (_, text) => text, bold: text => text };
+	ui.setWidget = (_, factory) => {
+		widget?.dispose();
+		widget = factory?.(tui, theme);
+	};
+	return { tui, panel: (width = 80) => widget?.render(width).join("\n") };
+}
+
+test("the spinner takes one rail cell, preserves the status and stops on replacement or removal", t => {
+	const { ui } = fixture(t);
+	const { tui, panel } = mountPanel(ui);
+	const location = { ...stop(1), path: "/src/" + "長い名前".repeat(10) + ".c" };
+	showPosition(ui, location, undefined, true);
+	assert.match(panel(40), /^⠋ Stop 1\/10 .* · Generating$/);
+	for (let i = 0; i < 10; i++) {
+		const before = panel();
+		for (const width of [0, 1, 2, 3, 16, 32, 40, 80]) {
+			assert.ok(visibleWidth(panel(width)) <= width);
+			assert.doesNotMatch(panel(width), /\n/);
+		}
+		t.mock.timers.tick(100);
+		assert.notEqual(panel()[0], before[0]);
+		assert.equal(panel().slice(1), before.slice(1));
+	}
+	assert.equal(tui.renders, 10);
+	showPosition(ui, location);
+	assert.match(panel(), /^│ Stop/);
+	t.mock.timers.tick(500);
+	assert.equal(tui.renders, 10);
+	showPosition(ui, location, undefined, true);
+	showPosition(ui);
+	t.mock.timers.tick(500);
+	assert.equal(tui.renders, 10);
+});
+
 for (const move of [false, true]) {
 	test(`prefetch fills the first panel without a revisit and respects early navigation (move=${move})`, async t => {
 		initTheme("dark", false);
@@ -94,25 +133,33 @@ for (const move of [false, true]) {
 				return { result: () => promise };
 			},
 		} };
-		const theme = { fg: (_, text) => text, bold: text => text };
-		const panel = () => ui.widget({ terminal: { rows: 30 } }, theme).render(80).join("\n");
+		const { tui, panel } = mountPanel(ui);
 		walk.update({ ...stops[0], origin: "pi" }, ctx);
 		walk.startPrefetch("tour", "RX", stops, ctx, () => false);
 		const result = walk.arrival({ id: "tour", stop: stops[0], total: 2 });
 		assert.equal(result.terminate, true);
 		assert.doesNotMatch(result.content[0].text, /Explain this stop now/);
-		assert.match(panel(), /│ Stop 1\/2 .*preparing explanation/);
+		assert.match(panel(), /^⠋ Stop 1\/2 .* · Generating$/);
 		assert.equal(jobs.size, 0);
 		walk.onAgentSettled(false, ctx);
 		assert.deepEqual([...jobs.keys()], [1, 2]);
 		if (move) {
 			walk.update(stops[1], ctx);
+			assert.match(panel(), /^⠋ Stop 2\/2 .*Generating/);
 			tick();
+		} else {
+			walk.update({ ...stops[0], change: "visibility", peekVisible: false }, ctx);
+			tick();
+			assert.equal(tui.renders, 0);
+			assert.equal(panel(), undefined);
+			walk.update({ ...stops[0], change: "visibility", peekVisible: true }, ctx);
+			t.mock.timers.tick(100);
+			assert.match(panel(), /^⠙ Stop 1\/2 .*Generating/);
 		}
 		jobs.get(1)();
 		await drain();
 		if (move) {
-			assert.match(panel(), /Stop 2\/2 .*preparing explanation/);
+			assert.match(panel(), /Stop 2\/2 .*Generating/);
 			assert.doesNotMatch(panel(), /Answer 1/);
 		} else {
 			assert.match(panel(), /Stop 1\/2 .*cached\n│ Answer 1/);
@@ -121,6 +168,10 @@ for (const move of [false, true]) {
 		jobs.get(2)();
 		await drain();
 		assert.match(panel(), move ? /Answer 2/ : /Answer 1/);
+		assert.match(panel(), /^│ Stop .*cached/);
+		const renders = tui.renders;
+		tick();
+		assert.equal(tui.renders, renders);
 		assert.equal(turns.length + chat.length, 0);
 		walk.reset();
 	});
