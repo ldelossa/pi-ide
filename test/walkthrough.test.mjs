@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate as drain } from "node:timers/promises";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Walkthrough } from "../editor-tools.ts";
@@ -76,6 +77,64 @@ test("peek visits are session-only; the cached panel and local reader do not rep
 	assert.equal(chat.length, 1);
 	assert.equal(chat[0].display, true);
 	assert.match(chat[0].content, /Note 2/);
+	walk.reset();
+});
+
+for (const move of [false, true]) {
+	test(`prefetch fills the first panel without a revisit and respects early navigation (move=${move})`, async t => {
+		initTheme("dark", false);
+		const { walk, idle, ui, turns, chat, tick } = fixture(t);
+		const stops = [1, 2].map(index => ({ ...stop(index), total: 2 }));
+		const jobs = new Map();
+		const ctx = { ...idle, model: {}, modelRegistry: {
+			streamSimple(_, prompt) {
+				const { index } = JSON.parse(prompt.messages[0].content);
+				const { promise, resolve } = Promise.withResolvers();
+				jobs.set(index, () => resolve({ stopReason: "stop", content: [{ type: "text", text: `Answer ${index}` }] }));
+				return { result: () => promise };
+			},
+		} };
+		const theme = { fg: (_, text) => text, bold: text => text };
+		const panel = () => ui.widget({ terminal: { rows: 30 } }, theme).render(80).join("\n");
+		walk.update({ ...stops[0], origin: "pi" }, ctx);
+		walk.startPrefetch("tour", "RX", stops, ctx, () => false);
+		const result = walk.arrival({ id: "tour", stop: stops[0], total: 2 });
+		assert.equal(result.terminate, true);
+		assert.doesNotMatch(result.content[0].text, /Explain this stop now/);
+		assert.match(panel(), /│ Stop 1\/2 .*preparing explanation/);
+		assert.equal(jobs.size, 0);
+		walk.onAgentSettled(false, ctx);
+		assert.deepEqual([...jobs.keys()], [1, 2]);
+		if (move) {
+			walk.update(stops[1], ctx);
+			tick();
+		}
+		jobs.get(1)();
+		await drain();
+		if (move) {
+			assert.match(panel(), /Stop 2\/2 .*preparing explanation/);
+			assert.doesNotMatch(panel(), /Answer 1/);
+		} else {
+			assert.match(panel(), /Stop 1\/2 .*cached\n│ Answer 1/);
+			assert.match(walk.context(), /Answer 1/);
+		}
+		jobs.get(2)();
+		await drain();
+		assert.match(panel(), move ? /Answer 2/ : /Answer 1/);
+		assert.equal(turns.length + chat.length, 0);
+		walk.reset();
+	});
+}
+
+test("prefetch falls back to the first chat explanation when the editor cannot show the note", t => {
+	const { walk, idle, ui } = fixture(t);
+	const first = { ...stop(1), origin: "pi", noteShown: false };
+	walk.update(first, idle);
+	walk.startPrefetch("tour", "RX", [first], { ...idle, model: {} }, () => false);
+	const result = walk.arrival({ id: "tour", stop: first, total: 1 });
+	assert.equal(result.terminate, undefined);
+	assert.match(result.content[0].text, /Explain this stop now/);
+	assert.equal(ui.widget, undefined);
 	walk.reset();
 });
 

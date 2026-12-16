@@ -52,8 +52,8 @@ export async function excerpt(cwd: string, stop: Stop, signal: AbortSignal): Pro
 	}
 }
 
-// One ordered queue per tour. Stop 1 belongs to the main start_walkthrough
-// response. A cancelled job occupies its slot until the provider settles.
+// One ordered queue per tour, including the first stop. A cancelled job
+// occupies its slot until the provider settles.
 export class WalkthroughPrefetch {
 	readonly id: string;
 	private readonly options: Options;
@@ -66,7 +66,7 @@ export class WalkthroughPrefetch {
 	constructor(options: Options) {
 		this.options = options;
 		this.id = options.id;
-		this.order = options.stops.slice(1).map((_, i) => i + 2);
+		this.order = options.stops.map((_, i) => i + 1);
 	}
 
 	pause(): void {

@@ -130,7 +130,9 @@ Ordinary questions and background lookups should not interrupt you with a choice
 Choosing the IDE does not authorize file navigation or edits.
 While the model prepares a walkthrough, the tool row shows the title and the stop being drafted.
 Pi waits for the complete list before asking for approval so you can see every location.
-Starting a walkthrough opens the first stop and prompts Pi to explain the code there immediately.
+Starting a walkthrough opens the first stop and begins its explanation immediately.
+With prefetch enabled and the editor note visible, Pi shows “preparing explanation…” above the prompt, then replaces it with the answer without repeating it in chat.
+Otherwise, Pi explains the first stop in chat.
 Ask Pi to go next, back, or directly to a numbered stop.
 Only Pi can create or replace a tour.
 Neovim owns the committed stop and peek visibility.
@@ -205,7 +207,7 @@ Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`
   The default `0` generates explanations only on demand.
   Prefetch always asks for confirmation, even with automatic reveals.
   It spends model quota on unvisited stops and can restart cancelled requests.
-  After the first answer, background requests use the selected model, the tour title, nearby notes and, if approved and the read tool is enabled, up to 25 lines of saved source from the listed workspace file.
+  Starting with stop 1, background requests use the selected model, the tour title, nearby notes and, if approved and the read tool is enabled, up to 25 lines of saved source from the listed workspace file.
   They do not run tools or receive your conversation or unsaved changes.
   A settled jump takes priority over the normal order.
   Chat pauses background work, and ending the tour, changing models or disconnecting stops it.

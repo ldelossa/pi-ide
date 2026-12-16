@@ -207,7 +207,7 @@ export class Walkthrough {
 	}
 
 	startPrefetch(id: string, title: string, stops: Stop[], ctx: ExtensionContext, canRead: () => boolean): void {
-		if (!ctx.model || this.active?.id !== id || !this.active.noteShown) return;
+		if (!ctx.model || this.active?.id !== id || !this.active.noteShown || !this.panel) return;
 		this.stopPrefetch();
 		this.prefetch = new WalkthroughPrefetch({
 			id, title, stops, ctx, canRead, model: ctx.model, pi: this.pi, answers: this.answers,
@@ -224,6 +224,9 @@ export class Walkthrough {
 				else ctx.ui.notify("Walkthrough prefetch stopped. Cached answers remain available. Use :PiWalkExplain to request an explanation.", "warning");
 			},
 		});
+		// Queue the visible stop first. The workers start when the tool turn settles.
+		this.prefetch.prioritize(this.active.index);
+		showPosition(this.panel, this.active, undefined, true);
 	}
 
 	pausePrefetch(): void {
@@ -499,10 +502,15 @@ export class Walkthrough {
 		}
 	}
 
-	arrival(first?: { id: string; stop: Stop; total: number }): ReturnType<typeof textResult> {
+	arrival(first?: { id: string; stop: Stop; total: number }) {
 		// The first notification may arrive before or after the start acknowledgement.
 		const stop = this.active;
 		let heading = stop ? `Stop ${stop.index}/${stop.total} · ${target(stop)}` : "Walkthrough stop reached";
+		// The panel owns the first explanation. Mixed tool batches can still
+		// get a follow-up, so identify the panel in the result as well.
+		if (first && this.prefetch?.id === first.id && this.panel) {
+			return { ...textResult(`${heading}\nThe walkthrough panel is preparing the explanation.`), terminate: true };
+		}
 		if (!first && stop && this.prefetch && this.panel && this.answers.has(stop.index)) {
 			return textResult(`${heading}\nThe full cached explanation is displayed in Pi. Acknowledge the move briefly without repeating it, then wait.`);
 		}
@@ -585,7 +593,7 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 		},
 		description: "Guide the user through verified source locations in the IDE, one stop at a time. Start at stop 1 after the user chooses an IDE walkthrough.",
 		promptSnippet: "Start an interactive, user-paced code walkthrough in the connected IDE.",
-		promptGuidelines: ["Starting a walkthrough lands on stop 1. Explain it in the same response, just like a next or previous stop. A tour overview, editor note or navigation instructions alone are not an explanation."],
+		promptGuidelines: ["Call start_walkthrough on its own. If the walkthrough panel is preparing the explanation, do not repeat it in chat or advance. If the tool asks you to explain stop 1, explain the code in the same response, not just the tour overview or navigation instructions."],
 		parameters: objectSchema({
 			title: { type: "string", minLength: 1, maxLength: 180 },
 			stops: { type: "array", minItems: 1, maxItems: 100, items: objectSchema({ ...locationFields,
@@ -602,11 +610,11 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 			const preferences = navigationSettings(ctx.cwd);
 			const preview = stops.map((stop, index) => `${index + 1}. ${target(stop, ctx.cwd)}`).join("\n");
 			const model = ctx.model;
-			const prefetch = preferences.prefetch && preferences.editorNotes && stops.length > 1 && ctx.hasUI
+			const prefetch = preferences.prefetch && preferences.editorNotes && ctx.hasUI
 				&& model && typeof ctx.modelRegistry?.streamSimple === "function";
 			const readApproved = prefetch && pi.getActiveTools().includes("read");
 			const disclosure = prefetch
-				? `\nPrefetch explanations for ${stops.length - 1} more stops with ${model.provider}/${model.id} (two at a time, including unvisited stops)? Extra model requests use quota. Cancelled work may restart. The model receives the title and nearby notes.`
+				? `\nPrepare panel explanations for ${stops.length} stop${stops.length === 1 ? "" : "s"} with ${model.provider}/${model.id} (up to two at a time, including unvisited stops)? Background model requests use quota. Cancelled work may restart. The model receives the title and nearby notes.`
 					+ (readApproved ? " Include up to 25 lines of saved source near each stop in this workspace." : "")
 				: "";
 			const body = `Allow reveals anywhere in these files while this walkthrough is active?${disclosure}\n\n${preview}`;

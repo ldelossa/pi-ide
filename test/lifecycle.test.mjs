@@ -204,13 +204,13 @@ test("two workers continue through hide and reopen, but end cancels both and rem
 		res.once("close", () => { if (!res.writableEnded) closed.push(idx); });
 		return lock.promise;
 	} });
-	const first = prompt("Start", invoke("start_walkthrough", { title: "Tour", stops: [...stops, { ...stops[0], line: 4 }] }), ack);
+	const first = prompt("Start", invoke("start_walkthrough", { title: "Tour", stops }));
 	(await takeDialog("confirm"))(true);
 	await first;
-	await t.waitFor(() => assert.equal(requests.length, 4));
+	await t.waitFor(() => assert.equal(requests.length, 3));
 	await runLua("vim.cmd.PiWalkDismiss()");
 	locks[0].resolve();
-	await t.waitFor(() => assert.equal(requests.length, 5));
+	await t.waitFor(() => assert.equal(requests.length, 4));
 	await command("/ide-walk peek");
 	assert.deepEqual(closed, []);
 	await command("/ide-walk end");
