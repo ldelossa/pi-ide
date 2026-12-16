@@ -36,7 +36,7 @@ test("peek visits are session-only; the cached panel and local reader do not rep
 	initTheme("dark", false);
 	const { walk, idle, visits, turns, chat, ui, tick, finish } = fixture(t);
 	const tui = { terminal: { rows: 22 }, requestRender() {} };
-	const theme = { fg: (_, text) => text };
+	const theme = { fg: (_, text) => text, bold: (text) => text };
 	const render = () => ui.widget(tui, theme).render(36);
 	walk.update({ ...stop(1), origin: "pi" }, idle);
 	walk.arrival();
@@ -50,6 +50,7 @@ test("peek visits are session-only; the cached panel and local reader do not rep
 	assert.match(panel.join("\n"), /cached.*\n.*Saved answer/);
 	assert.match(panel.at(-1), /ide-answer/);
 	assert.ok(panel.length > 8 && panel.length <= 11 && panel.every(line => visibleWidth(line) <= 36));
+	assert.ok(panel.every(line => line.startsWith("│ ")));
 	tui.terminal.rows = 55;
 	assert.match(render().join("\n"), /Last word/);
 	assert.doesNotMatch(render().join("\n"), /ide-answer/);

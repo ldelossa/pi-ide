@@ -21,15 +21,19 @@ export function showPosition(ui: ExtensionUIContext, stop?: Position, answer?: s
 		return {
 			invalidate: () => body?.invalidate(),
 			render(width) {
+				// An accent rail sets the walkthrough apart from the transcript
+				// without any manual border width accounting.
+				const rail = theme.fg("accent", "│");
+				const content = Math.max(1, width - 2);
 				// Give the complete explanation room before falling back to the reader.
 				const limit = Math.max(1, tui.terminal.rows - 11);
-				const lines = body?.render(Math.max(width, 1)) ?? [];
+				const lines = body?.render(content) ?? [];
 				const clipped = lines.length + 1 > limit;
 				const label = heading(stop) + (body ? " · cached" : preparing ? " · preparing explanation…" : "");
-				const result = [theme.fg("accent", truncateToWidth(label, width))];
+				const result = [`${rail} ${theme.bold(theme.fg("accent", truncateToWidth(label, content)))}`];
 				if (limit < 2) return result;
-				result.push(...lines.slice(0, limit - (clipped ? 2 : 1)));
-				if (clipped) result.push(theme.fg("muted", truncateToWidth("/ide-answer · full explanation", width)));
+				result.push(...lines.slice(0, limit - (clipped ? 2 : 1)).map((line) => `${rail} ${line}`));
+				if (clipped) result.push(`${rail} ${theme.fg("muted", truncateToWidth("/ide-answer · full explanation", content))}`);
 				return result;
 			},
 		};
