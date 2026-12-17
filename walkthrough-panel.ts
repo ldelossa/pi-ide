@@ -7,7 +7,10 @@ const key = "pi-ide.walkthrough";
 const spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 
 function heading(stop: Position): string {
-	return `${stop.kind ?? "Stop"} ${stop.index}/${stop.total} · ${basename(stop.path).replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}:${stop.line}`;
+	// All changes covers the whole range: "All changes · 3 commits".
+	if (stop.kind === "Branch") return `${stop.path.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")} · ${stop.total} commits`;
+	const location = stop.kind === "Commit" ? stop.path : `${basename(stop.path)}:${stop.line}`;
+	return `${stop.kind ?? "Stop"} ${stop.index}/${stop.total} · ${location.replace(/[\x00-\x1f\x7f-\x9f]/g, " ")}`;
 }
 
 function markdown(answer: string): Markdown {

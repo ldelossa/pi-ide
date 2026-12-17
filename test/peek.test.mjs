@@ -84,7 +84,7 @@ function inline(s, line) {
 }
 
 test("peek grid stays below nearby stops and tracks real resize while the list has focus", options, async (t) => {
-	const { start, feed, snapshot, settled, runLua } = await peekFixture(t);
+	const { start, feed, snapshot, settled, runLua, remote } = await peekFixture(t);
 	await start([{ line: 37 }, { line: 39 }, { line: 40 }]);
 	const first = await snapshot();
 	inline(first, 37);
@@ -102,6 +102,7 @@ test("peek grid stays below nearby stops and tracks real resize while the list h
 	const small = await settled((s) => s.note?.relative === "editor" && s.note.height < 21);
 	inline(small, 39);
 	assert.equal(small.note.width + small.list.width, 86);
+	assert.equal(await remote(`vim.wo[${small.list.id}].cursorline and vim.wo[${small.list.id}].cursorlineopt=='line'`), "true");
 	await runLua("vim.o.columns = 120; vim.o.lines = 40");
 	inline(await settled((s) => s.note?.relative === "win" && s.note.height === 21), 39);
 	await feed("k");
@@ -193,6 +194,27 @@ test("config drives both footer and maps, highlights are buffer-local and cleare
 	await feed("X");
 	await settled(s => !s.open);
 	assert.equal(await remote("tostring(pcall(nav.peek))"), "false");
+});
+
+test("walkthrough list is a cursorless row selector while note and source retain normal cursors", options, async t => {
+	const { start, feed, snapshot, runLua, remote, settled } = await peekFixture(t);
+	await runLua("original_cursor=vim.o.guicursor");
+	await start([{ line: 4, note: "A readable explanation." }, { line: 8 }]);
+	const initial = await snapshot();
+	assert.match(await remote("vim.o.guicursor"), /PiIdeMenuCursor/);
+	await feed("lll$");
+	assert.equal(await remote(`vim.api.nvim_win_get_cursor(${initial.list.id})[2]`), "0");
+	assert.equal((await snapshot()).line, 4);
+	await feed("j");
+	await settled(s => s.line === 8);
+	await feed("<leader>l");
+	assert.equal(await remote("vim.o.guicursor==original_cursor"), "true");
+	await feed("l");
+	assert.equal(await remote("vim.api.nvim_win_get_cursor(0)[2]>0"), "true");
+	await feed("<Esc>");
+	assert.match(await remote("vim.o.guicursor"), /PiIdeMenuCursor/);
+	await feed("q");
+	assert.equal(await remote("vim.o.guicursor==original_cursor"), "true");
 });
 
 test("peek replacement, direct pane close, tiny windows and teardown do not leave stale state", options, async (t) => {

@@ -240,18 +240,101 @@ The prototype never force-switches, stashes or discards changes.
 | `j` / `k`, then `Enter` | Browse rows, then open a commit, file or hunk. In overview, commit rows preview only. In the diff, selecting a commit resumes its last hunk. |
 | `]h` / `[h` | Next / previous hunk, including across commits |
 | `m` | Toggle reviewed for the active hunk. Visits alone do not mark it. |
+| `L` / `1`–`3` | Cycle layouts / select inline, stacked or split |
+| `N` | Toggle the navigator independently of the explanation |
+| `E` | Hide or reopen the cached explanation peek |
+| `Ctrl-u` / `Ctrl-d` | Scroll the explanation from the navigator |
 | `O` | Show the overview or return to the selected hunk |
 | `Ctrl-w l` / `Ctrl-w h` | Explore the real source buffer / return to the tree |
 | `Q` | End and restore the original branch or detached commit |
 
+Layouts cycle `inline → stacked → split → inline`.
+`1` selects annotated source with a left sidebar tree, `2` selects parent-above/current-below comparison, and `3` selects parent-left/current-right comparison.
+Stacked and split use docked commit/file/hunk selectors below the comparison.
+Hide the inline sidebar with `N` for a source-only view; hint visibility remains independent in every layout.
+
+The review tree, commit/file/hunk selectors, overview chooser and walkthrough stop list use full-row `CursorLine` selection with no cell cursor.
+`j`/`k`, arrows and mouse placement select rows rather than text columns; headings and separators in the tree/overview are skipped.
+Existing `h`/`l` drawer pane switching and Enter actions are preserved.
+Normal cursor behavior and user cursor settings return in source, diffs, explanations and command input.
+
+Navigation emphasizes commit subjects and filenames, with revision/range details in subdued metadata rather than hash-prefixed choices.
+The inline tree is dense and hierarchical: numbered commits (`▸ 1` collapsed, `▾ 2` open), dim tree guides from the open commit to its files and hunks, and hunk states `○` new, `·` seen, `✓` reviewed and `●` current.
+The open commit shows its revision as a metadata row, marked "checked out" or "preview".
+Press `d` on a commit row (in the tree or the Commits drawer) for a details popup beside it: author with email, author date with relative age, committer when different, Git trailers as fields (Co-author, Signed-off, Reviewed, Acked, Tested, Reported, Suggested, Helped, Cc, and any other key such as `Fixes`), and the message without its trailer block.
+Trailers are parsed by Git itself; prompts still receive the complete message.
+On All changes it summarizes the range, commit count, authors, date span and every subject.
+A second `d` focuses the popup to scroll or yank; moving the selector cursor, or `q`/`Esc`/`Ctrl-[` inside, dismisses it.
+Details come from local Git and never change the review position.
+
+**All changes** is a root entry above the commits, like a pull request's file view.
+It coalesces the whole range: the checkout moves to the branch tip and paired layouts compare against the range base.
+Each combined hunk carries dim provenance, the numbers of the commits that contributed, computed locally with `git blame` (reverse blame for deletions) and no model calls.
+All changes has its own hunk numbering and reviewed marks, and `next`/`back` stay within it or within the per-commit itinerary.
+Pi explains the whole branch once when All changes is first visited, and each combined hunk gets its own terse hint; both are cached separately from commit content.
+Single-commit ranges, combined diffs over 512 KiB and changes that cancel out omit the view.
+Long file paths preserve the basename, hunk line fields align, and Git counts keep fixed columns with zero totals muted.
+Metadata and compact shortcut/footer rows are not selectable actions.
+Consistent pane-local headers identify the review, source and parent revision without replacing your global tabline or statusline.
+The active colorscheme supplies review surfaces, selection, metadata and Git colors; the compact hint keeps shared walkthrough chrome with a review-only contrasting text surface.
+
 From a source window use `:PiReview next`, `:PiReview back`, `:PiReview jump 3`, `:PiReview mark`, `:PiReview overview` or `:PiReview end`.
 Pi supports the same actions via `/ide-review`, plus `status` and `explain`.
 `navigate_code_review` exposes navigation to Pi for explicit requests.
-Changes are highlighted only for the active hunk. Removed lines are virtual, and deleted files use a read-only parent patch.
+Use `:PiReview layout next` or a layout name to change presentation, `:PiReview nav` to toggle navigation and `:PiReview note` to toggle the explanation.
+Source-buffer shortcuts use `<LocalLeader>rn` for navigation, `<LocalLeader>rl` for cycling, `<LocalLeader>r1` through `r3` for a preset and `<LocalLeader>re` for the explanation.
+They are installed only when the mapping is free and are removed on leaving that source.
 
-After a short pause, Pi sends the selected hunk, path and commit subject to the selected model for an inline note and a longer explanation above the Pi prompt.
-This uses quota. Returning to an explained hunk reuses its session cache.
-Use `/ide-answer` to read the full answer or `/ide-review explain` to regenerate it.
+Changes are highlighted only for the active hunk.
+The gutter distinguishes additions, replacements and deletion boundaries using theme highlights, including GitSigns groups when available without requiring Gitsigns.
+Removed lines are virtual, and deleted files use a read-only parent patch.
+Commit, file and hunk rows show Git insertion/deletion totals against that commit's immediate parent.
+Icons and numeric columns stay fixed while labels truncate to fit, including Unicode paths.
+
+After a short pause on a commit overview or hunk, Pi generates larger prose about the complete commit: its goal or algorithm, how the files and hunks fit together, and supported concerns.
+That explanation is cached once per commit and remains in Pi and `/ide-answer` as you move between its hunks.
+Each opened hunk receives a separately generated, terse hint explaining how its changed lines contribute to the surrounding algorithm or goal.
+Hints use the commit explanation, pinned file context and selected patch, rather than repeating the commit summary or extracting its first paragraph.
+
+Each request includes at most 64 KiB of serialized pinned context: commit messages, a compact series overview, patches and file excerpts where space permits, including unvisited hunks.
+File evidence comes from immutable Git objects at the selected commit, or its parent for deleted files, never from mutable working-tree content.
+Commit explanations consider at most eight files, with reads capped at 1 MiB per file and excerpts capped at 24 KiB before serialization; the selected hunk can request its own file context on demand.
+Truncated and omitted evidence is identified explicitly.
+There is no remote PR description, and unsupported motivation must not be presented as author intent.
+
+The hunk-specific hint appears immediately before the first edited row, leaving preceding context above it, using the walkthrough note-pane renderer without a surrounding frame or a second navigation list.
+Removed virtual rows count as edited rows; EOF-only deletions place the note after the final real context line.
+Changed code below it stays uninterrupted; real source bytes, line numbers and cursor position do not change.
+The hint body (`PiIdeReviewHintNormal`) uses the theme’s `NormalFloat` or `Pmenu` when it stands clearly apart from the code without mimicking cursor, selection or diff line colors, otherwise a neutral tint of the theme’s own background.
+The header and footer rows share a stronger band (`PiIdeReviewHintChrome`) marking where the hint starts and ends, with `PiIdeReviewHintTitle`, `PiIdeReviewHintKey` and `PiIdeReviewHintMuted` taken from `Title`, `Special` and `Comment` and kept readable on it.
+It preserves existing preview typography and all global/walkthrough groups.
+Defaults refresh on colorscheme changes, while explicit user highlight overrides are preserved.
+The entire hint pane starts at the code text column, after the native number/sign/fold/status gutter, leaving that gutter outside the annotation.
+Its inset and wrapping follow gutter changes and window resizing without replacing your gutter configuration.
+Its compact header shows the hunk position and source location, with shortcuts in a bottom strip.
+Height follows the wrapped content, capped at ten total display rows including the header and footer; longer notes remain scrollable.
+It reserves display rows instead of covering code.
+Commit prose and hunk hints have separate requests and caches; an uncached hunk may briefly wait, while commit prose already in progress is reused across adjacent-hunk navigation.
+`E` and `:PiReview note` hide or reopen it without another model request or a navigation change.
+`q` in the peek hides only the explanation, and `Esc` returns focus to source.
+The note remains cached across layout changes and navigator toggles, with matching space reserved at the parent-side edit boundary in paired diffs.
+Source exploration and asynchronously arriving hints do not pull the viewport back.
+While you scroll, the hint moves with its hunk; it hides while partly out of view and returns with the hunk, and its reserved rows stay in place so code never jumps.
+In paired layouts the parent keeps matching rows, including when the view's top line is the hunk anchor.
+`E` in review panes, `<LocalLeader>re` in the source or `:PiReview note` brings a scrolled-away hint back into view.
+Explicit navigation, layout changes or cached-hint reopening may reveal a nearby hunk boundary without moving the real cursor.
+Very small views can defer the hint; hiding the navigator can make more room.
+Walkthrough peeks keep their existing below-stop placement.
+Very small windows or an offscreen anchor can leave the answer in Pi instead.
+The compact explanation peek remains available in all three layouts.
+Navigators are docked and use themed separators rather than floating frames.
+If a layout cannot be attached, the review falls back to inline with navigation hidden; use `N` or `:PiReview nav` to reopen it when there is room.
+
+Generation uses quota.
+Returning to a visited commit or explained hunk reuses its session cache.
+Use `/ide-answer` to read the full cached commit explanation in Pi.
+In the overview, `/ide-review explain` regenerates commit prose and invalidates that commit's dependent hints.
+On an open hunk, it regenerates only that hunk's hint using the cached commit explanation.
 Navigation still works without successful model responses.
 
 End with `Q` before closing the editor.
@@ -263,6 +346,24 @@ This first pass supports local linear ranges of up to 30 nonempty commits and 51
 Merges, binary files, submodules, symlink changes, and files without text hunks are unsupported. Renames appear as deletion and addition.
 Use a recent Git that supports `--no-lazy-fetch` and `switch --no-overwrite-ignore`.
 There are no remote PR actions or background requests for unvisited hunks.
+
+## Plugin-owned buffers
+
+Neovim views use explicit `pi-ide://` identities rather than anonymous `[Scratch]` labels or fake source-file suffixes.
+Examples include `pi-ide://review/<id>/commits`, `pi-ide://review/<id>/parent/<sha>/search.js`, `pi-ide://walkthrough/<id>/note` and `pi-ide://edit/<id>/proposed/<path>`.
+These are virtual buffer identities, not filesystem paths.
+Pane titles and role metadata distinguish overview, changes, parent, hint, original snapshot and proposed content.
+
+Private buffers are unlisted and have swap/undo-file persistence disabled.
+Review-only views are created lazily; used panes can remain hidden for layout reuse and are released with their session.
+Notes and status views clean up when closed.
+Parent/deleted snapshots remain non-file, non-modifiable views with appropriate syntax highlighting.
+Edit proposals remain `acwrite` drafts: saving still signals acceptance, while Pi owns the subsequent disk write.
+
+Real source buffers keep their actual paths and preexisting state.
+Private buffers do not appear in ordinary-file APIs or leak their URIs into ambient source context, even if manually listed.
+Notes and menus resolve to their real source, and proposal drafts retain their explicit logical source-path metadata.
+Only explicitly owned resources are cleaned up; unrelated user buffers and buffers intentionally repurposed as ordinary files are not bulk-deleted.
 
 ## Language server tools
 

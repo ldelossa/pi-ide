@@ -34,6 +34,17 @@ function fixture(t) {
 	return { walk, visits, turns, chat, idle, busy, ui, start, finish, tick: () => t.mock.timers.tick(750) };
 }
 
+test("commit explanation panels use the full commit subject instead of a file/line label", () => {
+	initTheme("dark", false);
+	const ui = { setWidget(_key, widget) { this.widget = widget; } };
+	showPosition(ui, { kind: "Commit", index: 2, total: 3, path: "Preserve send/receive ordering", line: 0 }, "The full commit algorithm.");
+	const view = ui.widget({ terminal: { rows: 30 }, requestRender() {} }, { fg: (_key, text) => text, bold: text => text });
+	const lines = view.render(100);
+	assert.match(lines[0], /Commit 2\/3.*Preserve send\/receive ordering/);
+	assert.doesNotMatch(lines[0], /:0/);
+	view.dispose();
+});
+
 test("peek visits are session-only; the cached panel and local reader do not replay an answer in chat", async (t) => {
 	initTheme("dark", false);
 	const { walk, idle, visits, turns, chat, ui, tick, finish } = fixture(t);

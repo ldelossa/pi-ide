@@ -1,0 +1,50 @@
+import assert from "node:assert/strict";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { reviewHistory } from "./helpers/review-history.mjs";
+import { reviewDemoAnswer } from "./helpers/review-demo.mjs";
+import { reviewRange } from "../review-range.ts";
+import { ReviewGeneration } from "../review-generation.ts";
+
+test("demo generates full commit prose and distinct algorithm-aware hints for all seven pinned hunks", async t => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "review-demo-content-")));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const { git, base } = await reviewHistory(root);
+	const range = await reviewRange(root, "main", "topic");
+	const requests = [];
+	const engine = new ReviewGeneration(range, async (_kind, text) => {
+		const data = JSON.parse(text);
+		requests.push(data);
+		return reviewDemoAnswer(data);
+	});
+	const signal = new AbortController().signal, hints = [];
+	for (let i = 1; i <= 7; i++) hints.push(await engine.hint(i, signal));
+	assert.equal(new Set(hints).size, 7);
+	assert.equal(requests.filter(r => r.kind === "commit").length, 3);
+	assert.equal(requests.filter(r => r.kind === "hunk").length, 7);
+	assert.match(hints[0], /counter/);
+	assert.match(hints[1], /results and loading cleanup/);
+	assert.match(hints[2], /controller/);
+	assert.match(hints[3], /superseded fetch/);
+	assert.match(hints[4], /browser fetch/);
+	assert.match(hints[5], /manual timing/);
+	assert.match(hints[6], /generation guard independently/);
+	assert.match(engine.commitCached(2), /shared active-controller reference/);
+	assert.match(engine.commitCached(2), /transport change is essential/);
+	for (let i = 1; i <= 7; i++) assert.equal(await engine.hint(i, signal), hints[i - 1]);
+	assert.equal(requests.length, 10, "All revisits reuse commit and hint caches");
+	// All changes: one branch explanation plus five combined hints, without touching commit caches.
+	const combined = [];
+	for (let i = 8; i <= 12; i++) combined.push(await engine.hint(i, signal));
+	assert.equal(requests.filter(r => r.kind === "branch").length, 1);
+	assert.equal(requests.filter(r => r.kind === "hunk").length, 12);
+	assert.match(engine.commitCached(0), /two cooperating mechanisms/);
+	assert.match(combined[1], /Declares both pieces of shared state/);
+	assert.match(combined[2], /generation check alone decides correctness/);
+	assert.equal(new Set(combined).size, 5);
+	assert.equal(requests.length, 16);
+	assert.equal(await git("rev-parse", "HEAD"), base, "Evidence reads never switch the checkout");
+	assert.throws(() => reviewDemoAnswer({ kind: "hunk", commitExplanation: "Context", selectedHunk: { path: "unknown", patch: "+unknown" } }), /refusing a generic/);
+});

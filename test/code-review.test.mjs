@@ -6,12 +6,13 @@ import { test } from "node:test";
 import { reviewRange } from "../review-range.ts";
 import { reviewPresentation } from "../code-review.ts";
 import { reviewHistory } from "./helpers/review-history.mjs";
+import { reviewDemoAnswer } from "./helpers/review-demo.mjs";
 import { ack, connectIde, plugin, setup, tabs } from "./helpers/environment.mjs";
 import { decode, input, payload } from "./helpers/contracts.mjs";
 
 const options = { skip: !plugin, timeout: 25000 };
 const source = 'vim.api.nvim_win_get_buf(vim.api.nvim_tabpage_list_wins(0)[2])';
-const noteShown = `vim.wait(4200, function() for _,m in ipairs(vim.api.nvim_buf_get_extmarks(${source}, -1, 0, -1, {details=true})) do if vim.inspect(m):find('Only publish') then return true end end end)`;
+const noteShown = `vim.wait(4200, function() for _,w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do if require('pi-ide.review_note').is_window(w) and table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w),0,-1,false),'\\n'):find('Only publish',1,true) then return true end end end)`;
 
 test("pinned Git history uses immediate parents and literal paths; placement changes need no model", async t => {
 	const dir = await realpath(await mkdtemp(join(tmpdir(), "review-")));
@@ -30,9 +31,14 @@ test("pinned Git history uses immediate parents and literal paths; placement cha
 	await assert.rejects(reviewRange(dir, "topic", "main"), /linear/);
 	await git("merge", "--no-ff", "topic", "-m", "Merge fixture");
 	await assert.rejects(reviewRange(dir, base, "HEAD"), /linear/);
-	const a = { note: "note", explanation: "details" };
-	assert.deepEqual(reviewPresentation(a), { note: "note", panel: "details" });
-	assert.deepEqual(reviewPresentation(a, false), { note: "", panel: "note\n\ndetails" });
+	assert.match(r.commits[0].message, /Ignore stale search replies/);
+	const a = { explanation: "A full commit explanation.\n\nWith broader context.", hint: "This hunk retains the active controller for cancellation." };
+	assert.deepEqual(reviewPresentation(a), { note: a.hint, panel: a.explanation });
+	assert.deepEqual(reviewPresentation(a, false), { note: "", panel: a.explanation });
+	const single = { explanation: "A single paragraph with no extra detail." };
+	assert.deepEqual(reviewPresentation(single), { note: "", panel: single.explanation });
+	const wrapped = { explanation: "Commit-wide context.", hint: "変更🚀 stays useful\nacross soft line breaks." };
+	assert.deepEqual(reviewPresentation(wrapped), { note: wrapped.hint, panel: wrapped.explanation });
 });
 
 test("editor guards switches, reuses real buffers and restores branch on end", options, async t => {
@@ -84,7 +90,7 @@ test("editor guards switches, reuses real buffers and restores branch on end", o
 	assert.equal(events.at(-1).reviewed, 1);
 });
 
-test("local presets preserve review state and show the actual parent without navigation", options, async t => {
+test("named layouts and cycling preserve review state and show the actual parent without navigation", options, async t => {
 	const { workspace, lockDir, remote, runLua } = await setup(t, plugin, undefined, { editorOnly: true });
 	const { git, first, base, head } = await reviewHistory(workspace);
 	const range = await reviewRange(workspace, base, head);
@@ -94,6 +100,7 @@ test("local presets preserve review state and show the actual parent without nav
 	const call = async (action, revision, args) => decode("codeReview", await ide.callTool("codeReview", {
 		id: "layouts", action, revision, ...args,
 	}, 5000));
+	await runLua('vim.g.maplocalleader = ","; vim.o.lines=70; vim.o.columns=180');
 	await call("start", undefined, { range });
 	await call("jump", 0, { index: 2 });
 	const pos = await call("mark", 1);
@@ -102,9 +109,11 @@ test("local presets preserve review state and show the actual parent without nav
 		vim.api.nvim_win_set_cursor(right,{13,2})
 		function inspect_layout()
 			local info = { floats=0, diffs=0, windows=0, cursor=vim.api.nvim_win_get_cursor(right),
-				win=vim.api.nvim_win_get_position(right), same=vim.api.nvim_win_get_buf(right)==src,
-				note=vim.inspect(vim.api.nvim_buf_get_extmarks(src,-1,0,-1,{details=true})):find('Only publish')~=nil }
+				win=vim.api.nvim_win_get_position(right), same=vim.api.nvim_win_get_buf(right)==src, note=false }
 			for _,win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+				if require('pi-ide.review_note').is_window(win) then
+					info.note=table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(win),0,-1,false),'\\n'):find('Only publish',1,true)~=nil
+				else
 				info.windows=info.windows+1
 				if vim.api.nvim_win_get_config(win).relative~='' then info.floats=info.floats+1 end
 				if vim.wo[win].diff then
@@ -113,9 +122,17 @@ test("local presets preserve review state and show the actual parent without nav
 						local buf=vim.api.nvim_win_get_buf(win)
 						info.parent=table.concat(vim.api.nvim_buf_get_lines(buf,0,-1,false),'\\n')
 						info.parentPos=vim.api.nvim_win_get_position(win)
+						info.parentWindow=win
 						info.readonly=not vim.bo[buf].modifiable
 					end
 				end
+				end
+			end
+			if info.parentWindow and info.note then
+				vim.cmd('redraw')
+				local a=vim.fn.screenpos(right,15,1).row
+				local b=vim.fn.screenpos(info.parentWindow,13,1).row
+				info.afterAligned=a>0 and b>0 and a-info.win[1]==b-info.parentPos[1]
 			end
 			return vim.json.encode(info)
 		end`);
@@ -125,23 +142,48 @@ test("local presets preserve review state and show the actual parent without nav
 		return inspect();
 	};
 	const original = await git("show", `${base}:search.js`);
-	for (const [name, windows, diffs, floats] of [["split",5,2,0],["peek",4,0,3],["stacked",5,2,0],["focus",1,0,0],["inline",2,0,0]]) {
-		const info = await act(`layout ${name}`);
-		assert.deepEqual([info.windows, info.diffs, info.floats], [windows, diffs, floats], `${name}: ${JSON.stringify(info)}`);
-		assert.ok(info.same && info.note);
-		assert.deepEqual(info.cursor, [13,2]);
-		if (diffs) {
-			assert.equal(info.parent, original);
-			assert.equal(info.readonly, true);
-			assert.ok(name === "split" ? info.parentPos[1] < info.win[1] : info.parentPos[0] < info.win[0]);
+	assert.deepEqual(JSON.parse(await remote("vim.json.encode(require('pi-ide.review_layout').names)")), ["inline", "stacked", "split"]);
+	const completion = JSON.parse(await remote("vim.json.encode(vim.fn.getcompletion('PiReview layout ', 'cmdline'))"));
+	assert.deepEqual(completion.sort(), ["inline", "next", "split", "stacked"]);
+	assert.deepEqual(JSON.parse(await remote("vim.json.encode(require('pi-ide.review_layout').names)")), ["inline", "stacked", "split"], "Completion must not mutate the cycle");
+	await runLua(`local layout=require('pi-ide.review_layout'); local state={layout='inline'}
+		for _,name in ipairs({'peek','focus'}) do local ok,err=pcall(layout.select,state,name)
+			assert(not ok and tostring(err):find('Expected inline, stacked, split or next',1,true)); assert(state.layout=='inline')
+		end
+		for _,buf in ipairs(vim.api.nvim_list_bufs()) do if vim.b[buf].pi_ide_menu then
+			vim.api.nvim_buf_call(buf,function() assert(vim.fn.maparg('4','n')==''); assert(vim.fn.maparg('5','n')=='') end)
+		end end
+		vim.api.nvim_win_call(right,function() assert(vim.fn.maparg(',r4','n')==''); assert(vim.fn.maparg(',r5','n')=='') end)`);
+	const layouts = [["stacked",5,2,0],["split",5,2,0],["inline",2,0,0]];
+	for (const mode of ["named", "next", "keys", "numbers"]) {
+		for (const [name, windows, diffs, floats] of layouts) {
+			let info;
+			if (mode === "keys" || mode === "numbers") {
+				// Exercise source mappings on wraparound as well as menu bindings.
+				const key = mode === "keys" ? (name === "inline" ? ",rl" : "L")
+					: name === "inline" ? ",r1" : name === "stacked" ? "2" : "3";
+				await runLua(`${name === "inline" ? "vim.api.nvim_set_current_win(right); " : ""}vim.api.nvim_feedkeys(${JSON.stringify(key)}, "xt", false)`);
+				info = await inspect();
+			} else info = await act(`layout ${mode === "next" ? "next" : name}`);
+			assert.deepEqual([info.windows, info.diffs, info.floats], [windows, diffs, floats], `${mode}/${name}: ${JSON.stringify(info)}`);
+			assert.ok(info.same && info.note, `${mode}/${name}: ${JSON.stringify(info)}`);
+			assert.deepEqual(info.cursor, [13,2]);
+			if (diffs) {
+				assert.equal(info.parent, original);
+				assert.equal(info.readonly, true);
+				if (name === "split") assert.equal(info.afterAligned, true, `${mode}/${name}: ${JSON.stringify(info)}`);
+				assert.ok(name === "split" ? info.parentPos[1] < info.win[1] : info.parentPos[0] < info.win[0]);
+			}
+			assert.equal((await act("nav")).windows, diffs ? 2 : 1);
+			assert.equal((await act("nav")).windows, windows);
+			assert.deepEqual(await call("status"), pos);
 		}
-		assert.equal((await act("nav")).windows, name === "focus" ? 4 : diffs ? 2 : 1);
-		assert.equal((await act("nav")).windows, windows);
-		assert.deepEqual(await call("status"), pos);
 	}
+	// Omitting the layout argument uses the same forward cycle.
+	assert.equal((await act("layout")).diffs, 2);
+	assert.deepEqual(await call("status"), pos);
 	assert.equal(events.length, 3);
 	assert.equal(await git("rev-parse", "HEAD"), first);
-	await act("layout split");
 	await call("jump", 2, { index: 6 });
 	assert.match((await inspect()).parent, /Check that a slow reply/);
 	assert.equal(await remote("vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(right),0,1,false)[1]"), "");
@@ -150,6 +192,49 @@ test("local presets preserve review state and show the actual parent without nav
 	assert.equal((await act("layout stacked")).diffs, 2);
 	await call("end", 4);
 	assert.equal(await remote(tabs), "1");
+	assert.equal(await git("branch", "--show-current"), "main");
+});
+
+test("layout attachment failure falls back to inline with hidden navigation and preserves cached hints", options, async t => {
+	const { workspace, lockDir, runLua, remote } = await setup(t, plugin, undefined, { editorOnly: true });
+	const { git } = await reviewHistory(workspace);
+	const range = await reviewRange(workspace, "main", "topic");
+	const ide = await connectIde(t, lockDir);
+	const call = async (action, revision, args) => decode("codeReview", await ide.callTool("codeReview", { id: "fallback", action, revision, ...args }, 5000));
+	await runLua("vim.o.lines=70; vim.o.columns=180");
+	await call("start", undefined, { range });
+	const position = await call("jump", 0, { index: 4 });
+	await call("note", 1, { note: "This hunk cancels the superseded request." });
+	await runLua(`right=require('pi-ide.code_review').source_window(vim.api.nvim_get_current_win())
+		src=vim.api.nvim_win_get_buf(right); original=table.concat(vim.api.nvim_buf_get_lines(src,0,-1,false),'\\n')
+		vim.api.nvim_win_set_cursor(right,{16,2})
+		local layout=require('pi-ide.review_layout'); local real=layout.attach
+		layout.attach=function() error('Simulated attachment failure') end
+		vim.cmd('PiReview layout split'); layout.attach=real
+		function fallback_state()
+			local result={windows=0,diffs=0,note=false,cursor=vim.api.nvim_win_get_cursor(right),
+				same=table.concat(vim.api.nvim_buf_get_lines(src,0,-1,false),'\\n')==original}
+			for _,w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+				if require('pi-ide.review_note').is_window(w) then result.note=true
+				else result.windows=result.windows+1; if vim.wo[w].diff then result.diffs=result.diffs+1 end end
+			end
+			return vim.json.encode(result)
+		end`);
+	const fallback = JSON.parse(await remote("fallback_state()"));
+	assert.deepEqual(fallback, { windows: 1, diffs: 0, note: true, cursor: [16,2], same: true });
+	assert.deepEqual(await call("status"), position);
+	await runLua("vim.cmd('PiReview nav')");
+	assert.equal(JSON.parse(await remote("fallback_state()")).windows, 2);
+	await runLua("vim.cmd('PiReview layout next')");
+	const paired = JSON.parse(await remote("fallback_state()"));
+	assert.equal(paired.diffs, 2);
+	assert.equal(paired.windows, 5);
+	assert.equal(paired.note, true);
+	assert.equal(await remote(`(function() local before; for _,w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+		if w~=right and vim.wo[w].diff then before=w end end
+		return vim.api.nvim_win_get_position(before)[1]<vim.api.nvim_win_get_position(right)[1] end)()`), "true", "Fallback must cycle from inline into stacked");
+	assert.deepEqual(await call("status"), position);
+	await call("end", 1);
 	assert.equal(await git("branch", "--show-current"), "main");
 });
 
@@ -174,7 +259,40 @@ test("a review does not overwrite external HEAD changes and can restore a detach
 	assert.equal(await git("branch", "--show-current"), "");
 });
 
-test("Pi confirms once, explains the selected patch, caches on return and restores on disconnect", options, async t => {
+test("adjacent same-file hunks receive different inline hints while sharing one commit explanation", options, async t => {
+	const env = await setup(t, plugin);
+	const { git } = await reviewHistory(env.workspace);
+	const range = await reviewRange(env.workspace, "main", "topic");
+	const prose = reviewDemoAnswer({ kind: "commit", commit: range.commits[0] });
+	const hints = range.commits[0].hunks.map(h => reviewDemoAnswer({ kind: "hunk", commitExplanation: prose, selectedHunk: h }));
+	const start = env.command("/ide-review main topic");
+	const approve = await env.takeDialog("confirm");
+	env.background.push({ text: prose }, ...hints.map(text => ({ text })));
+	approve(true); await start; await env.notification("Review open");
+	const shown = text => env.remote(`vim.wait(4200,function() for _,w in ipairs(vim.api.nvim_list_wins()) do
+		if require('pi-ide.review_note').is_window(w) then
+			return table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w),0,-1,false),'\\n')==${JSON.stringify(text)}
+		end end end)`);
+	await env.runLua('vim.cmd("PiReview jump 1")');
+	assert.equal(await shown(hints[0]), "true");
+	await env.runLua('vim.cmd("PiReview next")');
+	assert.equal(await shown(hints[1]), "true");
+	assert.notEqual(hints[0], hints[1]);
+	const data = env.requests.map(r => JSON.parse(r.messages.findLast(m => m.role === "user").content));
+	assert.deepEqual(data.map(d => d.kind), ["commit", "hunk", "hunk"]);
+	assert.equal(data[1].selectedHunk.path, data[2].selectedHunk.path);
+	assert.notEqual(data[1].selectedHunk.patch, data[2].selectedHunk.patch);
+	assert.equal(data[1].commitExplanation, prose);
+	assert.equal(data[2].commitExplanation, prose);
+	assert.match(data[2].files[0].ranges[0].text, /let generation = 0/);
+	await env.runLua('vim.cmd("PiReview back"); for _=1,3 do vim.cmd("PiReview layout next") end');
+	assert.equal(await shown(hints[0]), "true");
+	assert.equal(env.requests.length, 3);
+	await env.runLua('vim.cmd("PiReview end")');
+	assert.equal(await git("branch", "--show-current"), "main");
+});
+
+test("Pi confirms once, explains the commit separately from its hunk hint and caches both", options, async t => {
 	const env = await setup(t, plugin);
 	const { git, base, first } = await reviewHistory(env.workspace);
 	const decline = env.command("/ide-review main topic");
@@ -186,19 +304,44 @@ test("Pi confirms once, explains the selected patch, caches on return and restor
 	const start = env.command("/ide-review main topic");
 	const approve = await env.takeDialog("confirm");
 	assert.match(approve.message, /without further prompts/);
+	assert.match(approve.message, /pinned-file context/);
+	env.background.push(
+		{ sees: "let generation = 0", text: "This commit protects the latest search through a generation invariant.\n\nAn earlier search must not override a later one." },
+		{ sees: "commitExplanation", text: "Only publish current results." },
+	);
 	approve(true);
 	await start;
 	await env.notification("Review open");
-	env.background.push({ sees: "let generation = 0", text: "Only publish current results.\n\nAn earlier search must not override a later one." });
 	await env.runLua('vim.cmd("PiReview next")');
 	assert.equal(await env.remote(noteShown), "true");
 	assert.equal(await git("rev-parse", "HEAD"), first);
+	await env.runLua('vim.cmd("PiReview note"); vim.cmd("PiReview next"); vim.cmd("PiReview back"); for _=1,3 do vim.cmd("PiReview layout next") end');
+	assert.equal(await env.remote("require('pi-ide.review_note').height()"), "0");
+	await env.runLua('vim.cmd("PiReview note")');
+	assert.equal(await env.remote(noteShown), "true");
+	assert.equal(env.requests.length, 2);
+	const inline = await env.remote(`(function() for _,w in ipairs(vim.api.nvim_list_wins()) do
+		if require('pi-ide.review_note').is_window(w) then return table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w),0,-1,false),'\\n') end
+	end end)()`);
+	assert.equal(inline, "Only publish current results.");
+	assert.equal(await env.remote("require('pi-ide.review_note').height()"), "3");
+	const overview = JSON.parse(env.requests[0].messages.findLast(m => m.role === "user").content);
+	assert.equal(overview.kind, "commit");
+	assert.equal(overview.hunks.length, 2);
+	assert.match(overview.files[0].ranges[0].text, /let generation = 0/);
+	const evidence = JSON.parse(env.requests[1].messages.findLast(m => m.role === "user").content);
+	assert.equal(evidence.kind, "hunk");
+	assert.equal(evidence.selectedHunk.index, 1);
+	assert.match(evidence.commitExplanation, /generation invariant/);
+	assert.equal(evidence.review.commits.length, 3);
+	assert.match(evidence.commit.message, /Ignore stale search replies/);
 	await env.runLua('vim.cmd("PiReview mark"); vim.cmd("PiReview next"); vim.cmd("PiReview back")');
 	assert.equal(await env.remote(noteShown), "true");
-	await env.runLua('vim.cmd("PiReview layout split"); vim.cmd("PiReview layout focus"); vim.cmd("PiReview layout inline")');
+	await env.runLua('for _ = 1, 3 do vim.cmd("PiReview layout next") end');
 	assert.equal(await env.remote(noteShown), "true");
-	assert.equal(env.requests.length, 1);
+	assert.equal(env.requests.length, 2);
 	await env.prompt("Which commit?", { ...ack, sees: first });
+	assert.ok(env.requests.at(-1).messages.some(m => JSON.stringify(m).includes("An earlier search must not override a later one.")), "Full cached explanation stays available in Pi context");
 	const disconnect = env.command("/ide");
 	const select = await env.takeDialog();
 	select(select.options[0]);
