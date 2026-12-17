@@ -84,10 +84,10 @@ test("quiet tree/drawer metadata and footers are non-actions and do not change r
 	assert.ok(subject);assert.ok(!subject.includes(range.commits[0].oid.slice(0,7)),'Commit subjects are primary, not hash-prefixed');
 	assert.equal(lines.filter(l=>l.includes('Enter Open')).length,1);
 	assert.ok(!lines.some(l=>l.includes('L Layout    N Navigator')));
-	const metadata=lines.findIndex(l=>l.includes(range.commits[0].oid.slice(0,8))&&l.includes('│'))+1;
-	assert.ok(metadata>0,'Expanded commit shows its revision as tree metadata');
-	await runLua(`vim.api.nvim_win_set_cursor(treewin,{${metadata},0});vim.api.nvim_exec_autocmds('CursorMoved',{})`);
-	assert.match(await remote('vim.api.nvim_get_current_line()'),/search\.js/);
+	assert.ok(!lines.some(l=>l.includes(range.commits[0].oid.slice(0,8))),'No revision row: the hash lives in the details');
+	// The range row is metadata, not a choice.
+	await runLua(`vim.api.nvim_win_set_cursor(treewin,{1,0});vim.api.nvim_exec_autocmds('CursorMoved',{})`);
+	assert.doesNotMatch(await remote('vim.api.nvim_get_current_line()'),/ · 3 commits/);
 	assert.equal((await call('status')).revision,0);
 	await runLua(`vim.api.nvim_win_set_cursor(treewin,{vim.api.nvim_buf_line_count(tree),0});vim.api.nvim_exec_autocmds('CursorMoved',{})`);
 	assert.match(await remote('vim.api.nvim_get_current_line()'),/Test out-of-order replies/);
@@ -116,10 +116,9 @@ test("dense tree numbers commits, guides files and hunks, and keeps hunk state g
 	assert.ok(!content.some(l=>l.trim()===''),'Dense: no blank rows between commits:\n'+content.join('\n'));
 	assert.match(content[0],/ · 3 commits/);
 	assert.match(content.find(l=>l.includes('Ignore stale search replies')),/^▸ 1  /);
-	assert.match(content.find(l=>l.includes('Cancel superseded requests')),/^▾ 2  /);
+	assert.match(content.find(l=>l.includes('Cancel superseded requests')),/^▾\*2  /,'the checked-out commit is starred');
 	assert.match(content.find(l=>l.includes('Test out-of-order replies')),/^▸ 3  /);
-	const meta=content.find(l=>l.includes(range.commits[1].oid.slice(0,8)));
-	assert.match(meta,/^  │  [0-9a-f]{8} · checked out/);
+	assert.ok(!content.some(l=>l.includes(range.commits[1].oid.slice(0,8))),'no revision row');
 	assert.match(content.find(l=>l.includes('search.js')),/^  ├─ M search\.js/);
 	assert.match(content.find(l=>l.includes('transport.js')),/^  └─ M transport\.js/);
 	assert.match(content.find(l=>l.includes('L5')),/^  │  ├─ ✓ L5 /,'reviewed hunk');
@@ -132,7 +131,6 @@ test("dense tree numbers commits, guides files and hunks, and keeps hunk state g
 	const meta_rows=JSON.parse(await remote(`(function()local out={}
 		for _,m in ipairs(vim.api.nvim_buf_get_extmarks(tree,-1,0,-1,{details=true}))do if m[4].hl_group=='PiIdeReviewMeta' and m[3]>0 then out[#out+1]=m[2] end end;return vim.json.encode(out)end)()`));
 	const row=name=>lines.findIndex(l=>l.includes(name));
-	assert.ok(meta_rows.includes(row(range.commits[1].oid.slice(0,8))),'Revision metadata is muted');
 	assert.ok(!meta_rows.includes(row('Cancel superseded requests')),'The open commit subject is not muted');
 	await call('end',3);
 });

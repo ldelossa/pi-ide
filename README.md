@@ -237,6 +237,21 @@ Ordinary `read` and shell commands still see the saved file; nothing is auto-sav
 With both development extensions loaded, start Pi and Neovim in the same clean Git checkout.
 Try this in a disposable clone of a trusted project first.
 Use `/ide-review BASE HEAD`, for example `/ide-review main topic`, or ask Pi to review that local range with `start_code_review`.
+
+To review a pull or merge request, pass the forge, repository and number, or just paste its link:
+
+```
+/ide-review github://cilium/cilium/50745
+/ide-review codeberg://owner/repo/12
+/ide-review https://github.com/cilium/cilium/pull/50745
+```
+
+The extension does not talk to any forge itself.
+It hands the request to the model, which uses the forge's own CLI (`gh`, `glab`, `tea` or `berg`, or the web API) to list the commits.
+The model fetches the head into `refs/pi-ide/review/...` without checking anything out, uses the parent of the first commit as the base, and starts the ordinary review, so the usual confirmation still applies.
+It only reads: it never comments, approves, pushes or changes remotes.
+The current repository must share history with the forge repository, and the bash tool must be enabled.
+A link to one commit inside the request tells you which review commit it is.
 The base is excluded and must be an ancestor of the head.
 Pi pins the commits and compares each one with its own parent, without fetching or publishing anything.
 
@@ -251,12 +266,14 @@ The prototype never force-switches, stashes or discards changes.
 | --- | --- |
 | `j` / `k`, then `Enter` | Browse rows, then open a commit, file or hunk. In overview, commit rows preview only. In the diff, selecting a commit resumes its last hunk. |
 | `]h` / `[h` | Next / previous hunk, including across commits |
+| `]u` / `[u` | Next / previous unreviewed hunk in the current scope |
 | `m` | Toggle reviewed for the active hunk. Visits alone do not mark it. |
 | `L` / `1`–`3` | Cycle layouts / select inline, stacked or split |
 | `N` | Toggle the navigator independently of the explanation |
 | `E` | Hide or reopen the cached explanation peek |
 | `Ctrl-u` / `Ctrl-d` | Scroll the explanation from the navigator |
 | `O` | Show the overview or return to the selected hunk |
+| `?` | Show the keys for this pane |
 | `Ctrl-w l` / `Ctrl-w h` | Explore the real source buffer / return to the tree |
 | `Q` | End and restore the original branch or detached commit |
 
@@ -272,8 +289,8 @@ Normal cursor behavior and user cursor settings return in source, diffs, explana
 
 Navigation emphasizes commit subjects and filenames, with revision/range details in subdued metadata rather than hash-prefixed choices.
 The inline tree is dense and hierarchical: numbered commits (`▸ 1` collapsed, `▾ 2` open), dim tree guides from the open commit to its files and hunks, and hunk states `○` new, `·` seen, `✓` reviewed and `●` current.
-The open commit shows its revision as a metadata row, marked "checked out" or "preview".
-Press `d` on a commit row (in the tree or the Commits drawer) for a details popup beside it: author with email, author date with relative age, committer when different, Git trailers as fields (Co-author, Signed-off, Reviewed, Acked, Tested, Reported, Suggested, Helped, Cc, and any other key such as `Fixes`), and the message without its trailer block.
+The checked-out commit is marked with `*` (for example `▾*2`).
+Press `d` on any commit, file or hunk row (in the tree or a drawer) for a details popup about that commit beside it, with its hash and whether it is checked out: author with email, author date with relative age, committer when different, Git trailers as fields (Co-author, Signed-off, Reviewed, Acked, Tested, Reported, Suggested, Helped, Cc, and any other key such as `Fixes`), and the message without its trailer block.
 Trailers are parsed by Git itself; prompts still receive the complete message.
 On All changes it summarizes the range, commit count, authors, date span and every subject.
 A second `d` focuses the popup to scroll or yank; moving the selector cursor, or `q`/`Esc`/`Ctrl-[` inside, dismisses it.
@@ -351,11 +368,14 @@ Navigation still works without successful model responses.
 
 End with `Q` before closing the editor.
 Disconnect attempts a safe restore; if blocked, resolve the changes yourself and use `:PiReview end` again.
-If the editor exits unexpectedly, inspect `git status` and restore the original branch or commit manually.
-Marks and answers are not persisted.
+If the editor exits unexpectedly, the next start suggests `:PiReview recover`, which restores the original branch or commit with the same safety checks.
+Reviewed marks persist across sessions for unchanged hunks; answers are not persisted.
+Opening another file from the review source (`:edit`, `gd`, pickers) uses a separate exploration tab, so the review layout is never replaced.
+Keys are configurable in the Neovim plugin's `setup()`.
 
-This first pass supports local linear ranges of up to 30 nonempty commits and 512 KiB of UTF-8 text patches.
-Merges, binary files, submodules, symlink changes, and files without text hunks are unsupported. Renames appear as deletion and addition.
+This first pass supports local linear ranges of up to 30 commits and 512 KiB of UTF-8 text patches.
+Binary files, submodules, symlinks, mode-only and empty-file changes are listed but not reviewable; a range needs at least one text hunk.
+Merges are unsupported. Renames appear as deletion and addition.
 Use a recent Git that supports `--no-lazy-fetch` and `switch --no-overwrite-ignore`.
 There are no remote PR actions or background requests for unvisited hunks.
 

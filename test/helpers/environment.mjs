@@ -26,7 +26,7 @@ async function setup(t, pluginDir, settings, { piArgs = [], editorOnly = false }
 	const socket = join(root, "nvim.sock");
 	await Promise.all([mkdir(workspace), mkdir(agentDir), mkdir(lockDir)]);
 	if (settings) await writeFile(join(agentDir, "settings.json"), JSON.stringify(settings));
-	const env = { ...process.env, PI_IDE_LOCK_DIR: lockDir, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" };
+	const env = { ...process.env, PI_IDE_LOCK_DIR: lockDir, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1", PI_IDE_STATE_DIR: join(root, "state") };
 	delete env.NVIM;
 	const nvim = spawn(nvimBin, ["--headless", "-u", "NONE", "-i", "NONE", "--listen", socket,
 		"--cmd", `let &runtimepath = ${JSON.stringify(resolve(pluginDir))} . ',' . &runtimepath`,
@@ -58,7 +58,7 @@ async function setup(t, pluginDir, settings, { piArgs = [], editorOnly = false }
 	]);
 	assert.equal(ready, "READY");
 
-	if (editorOnly) return { workspace, lockDir, remote, runLua };
+	if (editorOnly) return { workspace, lockDir, remote, runLua, root, socket, env, nvim };
 	const model = await startModel(t);
 	const { server, requests, replies } = model;
 	await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { "review-test": {
@@ -110,6 +110,8 @@ async function setup(t, pluginDir, settings, { piArgs = [], editorOnly = false }
 		return records.slice(start);
 	}
 	const notification = (substring) => waitFor((r) => r.type === "extension_ui_request" && r.method === "notify" && r.message?.includes(substring));
+	const status = (pattern) => waitFor((r) => r.type === "extension_ui_request" && r.method === "setStatus" && r.statusKey === "pi-ide.position" && pattern.test(r.statusText ?? ""));
+	const statuses = () => records.filter((r) => r.type === "extension_ui_request" && r.method === "setStatus" && r.statusKey === "pi-ide.position").map((r) => r.statusText);
 	const handledDialogs = new Set();
 	const takeDialog = async (method = "select") => {
 		const dialog = await waitFor((r) => r.type === "extension_ui_request" && r.method === method && !handledDialogs.has(r.id));
@@ -148,7 +150,7 @@ async function setup(t, pluginDir, settings, { piArgs = [], editorOnly = false }
 		}
 		if (model.error) throw model.error;
 	}
-	return { workspace, lockDir, remote, runLua, prompt, notification, takeDialog, write, edit, toolResult, messages, pi, requests, command, neovimTurn, background: model.background };
+	return { workspace, lockDir, remote, runLua, prompt, notification, status, statuses, takeDialog, write, edit, toolResult, messages, pi, requests, command, neovimTurn, background: model.background };
 }
 
 const tabs = "#vim.api.nvim_list_tabpages()";

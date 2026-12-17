@@ -93,7 +93,7 @@ function place(ui: ExtensionUIContext, key: string, data: CardData) {
 }
 
 // The footer shows the position and whether its content is still pending.
-function cardPosition(ui: ExtensionUIContext, stop?: Position, answer?: string, preparing = false, summary?: string) {
+function cardPosition(ui: ExtensionUIContext, stop?: Position, answer?: string, preparing: boolean | string = false, summary?: string) {
 	if (!stop) {
 		clearTimeout(pending?.timer);
 		pending = undefined;
@@ -104,7 +104,9 @@ function cardPosition(ui: ExtensionUIContext, stop?: Position, answer?: string, 
 	const title = heading(stop);
 	summary ??= stop.note;
 	const ready = summary !== undefined ? answer !== undefined || !preparing : answer !== undefined;
-	ui.setStatus("pi-ide.position", ready ? title : `${title} · ${preparing ? "preparing" : "no explanation"}`);
+	// A string says what is happening (or what failed) instead of "preparing".
+	const detail = typeof preparing === "string" ? preparing : preparing ? "preparing" : "no explanation";
+	ui.setStatus("pi-ide.position", ready ? title : `${title} · ${detail}`);
 	if (!ready) {
 		if (pending && pending.key !== title) { clearTimeout(pending.timer); pending = undefined; }
 		return;
@@ -114,7 +116,7 @@ function cardPosition(ui: ExtensionUIContext, stop?: Position, answer?: string, 
 
 // The position view: explanation cards in the chat plus a footer status line.
 // Never another model request or a chat message the model reads.
-export function showPosition(ui: ExtensionUIContext, stop?: Position, answer?: string, preparing = false, summary?: string): void {
+export function showPosition(ui: ExtensionUIContext, stop?: Position, answer?: string, preparing: boolean | string = false, summary?: string): void {
 	cardPosition(ui, stop, answer, preparing, summary);
 }
 

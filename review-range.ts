@@ -6,27 +6,62 @@ const exec = promisify(execFile);
 // commits: 1-based numbers of range commits that contributed to a combined hunk.
 export type Hunk = { path: string; status: string; start: number; line: number; patch: string; commits?: number[] };
 export type ReviewCommit = { oid: string; parent: string; subject: string; message: string; messageTruncated?: boolean; hunks: Hunk[];
+	// Changed paths shown as non-navigable placeholders (binary, symlink, submodule, …).
+	skipped?: { path: string; reason: string }[];
 	author?: string; authorEmail?: string; authorDate?: string; committer?: string; committerEmail?: string; committerDate?: string;
 	// Display only: Git trailers, and the message without its trailer block.
 	trailers?: { key: string; value: string }[]; description?: string };
 // all: every commit coalesced, base to tip, like a pull request's file view.
 export type ReviewRange = { root: string; base: string; head: string; commits: ReviewCommit[]; all?: ReviewCommit };
 
+// A changed path the review cannot show as text hunks; listed, never navigable.
+export type Skipped = { path: string; reason: string };
+type Change = { hunks: Hunk[]; skipped: Skipped[] };
+
+const printable = (path: string) => !/[\x00-\x1f\x7f]/.test(path);
+const display = (path: string) => path.replace(/[\x00-\x1f\x7f]/g, "?").slice(0, 400);
+
+// Classify each changed path from --raw first, so only ordinary text files are
+// requested as patches and unsupported ones become placeholders, not failures.
+function entries(raw: string) {
+	const parts = raw.split("\0");
+	const result: { path: string; status: string; reason?: string }[] = [];
+	for (let i = 0; i + 1 < parts.length; i += 2) {
+		const meta = /^:(\d{6}) (\d{6}) \w+ \w+ ([A-Z])\d*$/.exec(parts[i]);
+		const path = parts[i + 1];
+		if (!meta || !path) continue;
+		const [, from, to, status] = meta;
+		const modes = [from, to].filter(m => m !== "000000");
+		let reason: string | undefined;
+		if (path.split("/").some(p => !p || p === ".." || p === ".")) throw new Error("Refusing an unsafe path from Git.");
+		if (!printable(path)) reason = "unprintable path";
+		else if (modes.includes("160000")) reason = "submodule";
+		else if (modes.includes("120000")) reason = "symlink";
+		else if (status === "T") reason = "type change";
+		else if (!"AMD".includes(status) || modes.some(m => m !== "100644" && m !== "100755")) reason = "unsupported change";
+		result.push({ path, status, reason });
+	}
+	return result;
+}
+
 // -z and --raw supply exact paths independently of Git's quoted patch headers.
-function hunks(diff: string): Hunk[] {
+function hunks(diff: string): Change {
 	const split = diff.indexOf("\0\0");
-	if (split < 0) throw new Error("Expected a non-empty text diff for each commit.");
+	if (split < 0) throw new Error("Expected a text diff for the selected files.");
 	const raw = diff.slice(0, split).split("\0");
 	const files = diff.slice(split + 2).split(/^diff --git /m).slice(1);
 	if (files.length * 2 !== raw.length) throw new Error("Cannot match patch headers to changed files.");
-	return files.flatMap((file, i) => {
+	const skipped: Skipped[] = [];
+	const result = files.flatMap((file, i) => {
 		const path = raw[i * 2 + 1];
 		const meta = /^:(?:100(?:644|755)|000000) (?:100(?:644|755)|000000) \w+ \w+ ([AMD])$/.exec(raw[i * 2]);
-		if (!meta || /[\x00-\x1f\x7f]/.test(path) || path.split("/").some(p => !p || p === ".." || p === ".")) {
-			throw new Error("Only ordinary files with printable paths are supported.");
-		}
+		if (!meta || !printable(path)) throw new Error("Only ordinary files with printable paths are supported.");
 		const patches = file.split(/^@@ /m).slice(1);
-		if (!patches.length) throw new Error(`No text hunks in ${path} (binary, mode-only or empty file).`);
+		if (!patches.length) {
+			const head = file.split("\n").slice(0, 8).join("\n");
+			skipped.push({ path, reason: /^Binary files /m.test(file) ? "binary" : /^old mode /m.test(head) ? "mode change" : "empty file" });
+			return [];
+		}
 		return patches.map(body => {
 			const match = /^-\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(body);
 			if (!match) throw new Error(`Invalid patch in ${path}`);
@@ -36,6 +71,21 @@ function hunks(diff: string): Hunk[] {
 			return { path, status: meta[1], start, line: start + context, patch: `@@ ${body}` };
 		});
 	});
+	return { hunks: result, skipped };
+}
+
+type Git = (...args: string[]) => Promise<string>;
+const diffArgs = ["diff", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-z", "--unified=3"];
+
+// One commit (or base..tip) as reviewable hunks plus skipped placeholders.
+async function change(git: Git, from: string, to: string): Promise<Change & { bytes: number }> {
+	const listed = entries(await git(...diffArgs, "--raw", from, to, "--"));
+	const skipped: Skipped[] = listed.filter(e => e.reason).map(e => ({ path: display(e.path), reason: e.reason! }));
+	const text = listed.filter(e => !e.reason).map(e => e.path);
+	if (!text.length) return { hunks: [], skipped, bytes: 0 };
+	const patch = await git(...diffArgs, "--raw", "--patch", from, to, "--", ...text.map(path => `:(literal)${path}`));
+	const parsed = hunks(patch);
+	return { hunks: parsed.hunks, skipped: [...skipped, ...parsed.skipped], bytes: Buffer.byteLength(patch) };
 }
 
 // Git parses trailers itself (%(trailers:only,unfold)); keep them display-only.
@@ -108,9 +158,8 @@ export async function reviewRange(cwd: string, from: string, to: string, signal?
 	for (const row of rows) {
 		const [oid, parent, subject = "", ...people] = row.split("\0");
 		if (parent !== previous) throw new Error("Expected a linear range from an ancestor to its descendant, without merges.");
-		const patch = await git("diff", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-			"--raw", "-z", "--patch", "--unified=3", parent, oid, "--");
-		size += Buffer.byteLength(patch);
+		const changed = await change(git, parent, oid);
+		size += changed.bytes;
 		if (size > 512 * 1024) throw new Error("Choose a smaller range (512 KiB of patches maximum).");
 		const rawMessage = (await git("show", "-s", "--no-show-signature", "--no-notes", "--format=%B", oid, "--")).trimEnd();
 		const message = Array.from(rawMessage).slice(0, 4096).join("");
@@ -118,14 +167,15 @@ export async function reviewRange(cwd: string, from: string, to: string, signal?
 		const description = withoutTrailers(message, trailers);
 		commits.push({ oid, parent, subject: subject.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 180),
 			message, messageTruncated: message !== rawMessage, ...identity(people),
-			...(trailers.length ? { trailers, ...(description !== message ? { description } : {}) } : {}), hunks: hunks(patch) });
+			...(trailers.length ? { trailers, ...(description !== message ? { description } : {}) } : {}),
+			hunks: changed.hunks, ...(changed.skipped.length ? { skipped: changed.skipped } : {}) });
 		previous = oid;
 	}
 	if (previous !== head) throw new Error("Could not pin the requested range.");
+	if (commits.every(c => !c.hunks.length)) throw new Error("No reviewable text changes in this range (only binary, symlink, submodule or mode changes).");
 	return { root, base, head, commits, all: await combined(git, base, head, commits, signal) };
 }
 
-type Git = (...args: string[]) => Promise<string>;
 
 // New-side (+) and old-side (-) line numbers changed by one hunk.
 function changedLines(patch: string) {
@@ -184,12 +234,12 @@ async function provenance(git: Git, base: string, head: string, commits: ReviewC
 
 async function combined(git: Git, base: string, head: string, commits: ReviewCommit[], signal?: AbortSignal) {
 	if (commits.length < 2) return undefined;
-	let all: Hunk[];
+	let all: Hunk[], skipped: Skipped[];
 	try {
-		const patch = await git("diff", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-			"--raw", "-z", "--patch", "--unified=3", base, head, "--");
-		if (!patch || Buffer.byteLength(patch) > 512 * 1024) return undefined;
-		all = hunks(patch);
+		const changed = await change(git, base, head);
+		if (!changed.hunks.length || changed.bytes > 512 * 1024) return undefined;
+		all = changed.hunks;
+		skipped = changed.skipped;
 	} catch {
 		// Changes that cancel out, or combined diffs outside the supported shape, simply omit the view.
 		signal?.throwIfAborted();
@@ -206,5 +256,5 @@ async function combined(git: Git, base: string, head: string, commits: ReviewCom
 		}
 	}
 	const message = commits.map((c, i) => `${i + 1}. ${c.subject}`).join("\n");
-	return { oid: head, parent: base, subject: "All changes", message, hunks: all } satisfies ReviewCommit;
+	return { oid: head, parent: base, subject: "All changes", message, hunks: all, ...(skipped.length ? { skipped } : {}) } satisfies ReviewCommit;
 }

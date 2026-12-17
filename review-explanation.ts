@@ -73,6 +73,8 @@ export function reviewCommitContext(range: ReviewRange, ci: number, files: Revie
 	const data = { kind: "commit", ...meta, files: [] as ReviewFileContext[],
 		hunks: [] as (ReviewRange["commits"][number]["hunks"][number] & { index: number; patchTruncated: boolean })[],
 		omitted: { files: new Set(commit.hunks.map(h => h.path)).size, hunks: commit.hunks.length },
+		// Changed paths without text hunks (binary, symlink, submodule, mode-only): names only.
+		skipped: (commit.skipped ?? []).slice(0, 50),
 	};
 	if (!fits(data)) throw new Error("Review metadata exceeds the explanation context limit.");
 	for (const file of files) appendFile(data, file, REVIEW_CONTEXT_BYTES / 2);
@@ -95,6 +97,7 @@ export function reviewBranchContext(range: ReviewRange, files: ReviewFileContext
 	const data = { kind: "branch", ...branchMetadata(range), files: [] as ReviewFileContext[],
 		hunks: [] as (ReviewRange["commits"][number]["hunks"][number] & { index: number; patchTruncated: boolean })[],
 		omitted: { files: new Set(all.hunks.map(h => h.path)).size, hunks: all.hunks.length },
+		skipped: (all.skipped ?? []).slice(0, 50),
 	};
 	while (!fits(data) && data.branch.messages.some(m => m.message.length > 64)) {
 		for (const m of data.branch.messages) m.message = utf8Prefix(m.message, Math.floor(Buffer.byteLength(m.message) / 2));

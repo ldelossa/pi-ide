@@ -9,6 +9,8 @@ import { showAnswer, showPosition } from "./walkthrough-panel.ts";
 
 type Snapshot = {
 	id: string; revision: number; index: number; overview: boolean; commit: number; reviewed: number; ended: boolean;
+	// Whether the editor currently holds a hint for the open hunk.
+	hinted?: boolean;
 };
 type Answer = { explanation: string; hint?: string };
 type Session = {
@@ -23,9 +25,31 @@ export function reviewPresentation(answer: Answer, editor = true) {
 
 const actions = ["next", "back", "jump", "mark", "overview", "status", "end"];
 
+// A forge change request: forge://OWNER/REPO/NUMBER[/COMMIT] or a web link.
+// The extension never talks to a forge itself; the model resolves the request
+// with the forge's own CLI, fetches it and starts the ordinary local review.
+const FORGE_SPEC = /^[a-z][a-z0-9+.-]{0,30}:\/\/\S+$/i;
+
+export function forgeBrief(spec: string) {
+	return [
+		`The user asked to review a change request from a code forge: ${JSON.stringify(spec)}.`,
+		"It is either FORGE://OWNER/REPO/NUMBER, optionally followed by /COMMIT (for example github://, gitlab:// or codeberg://), or a web link to a pull or merge request, possibly pointing at one of its commits.",
+		"Resolve it in the current repository and start the local review:",
+		"1. Identify the forge. Use its CLI when installed (gh for GitHub, glab for GitLab, tea or berg for Forgejo, Codeberg and Gitea); otherwise use its public web API with curl, or plain git. Only read: never comment, review, approve, push, or change remotes or Git config.",
+		"2. Get the request's commits in order and its head commit.",
+		"3. Fetch the head into the current repository without checking anything out, for example: git fetch --no-tags REMOTE_OR_URL HEAD_REF:refs/pi-ide/review/FORGE/OWNER/REPO/NUMBER. Prefer an existing remote whose URL matches OWNER/REPO, otherwise fetch from the repository URL directly. Typical head refs are refs/pull/N/head (GitHub, Forgejo, Gitea) and refs/merge-requests/N/head (GitLab). Never run checkout, switch, reset, stash or rebase.",
+		"4. If the current repository does not share history with OWNER/REPO, stop and tell the user.",
+		"5. The base is the parent of the request's first commit; the head is the fetched head commit. Check with git that the range is linear and has at most 30 commits; otherwise stop and explain.",
+		"6. Call start_code_review with the full base and head commit IDs. The user confirms there.",
+		"7. If the spec names a commit, tell the user which commit number it is in the review. Then wait; do not navigate on your own.",
+		"Keep the reply short.",
+	].join("\n");
+}
+
 export class CodeReview {
 	private session?: Session;
 	private timer?: ReturnType<typeof setTimeout>;
+	private progress?: ReturnType<typeof setInterval>;
 	private request?: AbortController;
 	private reader?: AbortController;
 	private captured?: Snapshot;
@@ -40,7 +64,7 @@ export class CodeReview {
 		const ref = { type: "string", minLength: 1, maxLength: 256 };
 		pi.registerTool({
 			name: "start_code_review", label: "Review local commits",
-			description: "On request, open an interactive IDE code review of a linear local Git range (exclusive base, inclusive head). Requires confirmation. Never fetches or posts.",
+			description: "On request, open an interactive IDE code review of a linear local Git range (exclusive base, inclusive head). Requires confirmation. Never posts. Fetch only for a forge review the user requested with /ide-review, into refs/pi-ide/review/*, never checking anything out.",
 			parameters: objectSchema({ base: ref, head: ref }, ["base", "head"]),
 			execute: async (_id, input, signal, _update, ctx) => {
 				const { base, head } = input as { base: string; head: string };
@@ -58,10 +82,14 @@ export class CodeReview {
 			},
 		});
 		pi.registerCommand("ide-review", {
-			description: "Review BASE HEAD locally, or next/back/jump N/mark/overview/status/explain/end",
+			description: "Review BASE HEAD locally, a forge change (github://OWNER/REPO/N or a PR/MR link), or next/back/jump N/mark/overview/status/explain/end",
 			handler: async (args, ctx) => {
 				const [first, second, ...extra] = args.trim().split(/\s+/);
 				try {
+					if (first && !second && FORGE_SPEC.test(first)) {
+						ctx.ui.notify(this.forgeReview(ctx, first), "info");
+						return;
+					}
 					if (extra.length) throw new Error("Usage: /ide-review BASE HEAD");
 					if (first === "explain" && !second) {
 						const s = this.session;
@@ -78,6 +106,16 @@ export class CodeReview {
 				} catch (e) { ctx.ui.notify(e instanceof Error ? e.message : String(e), "warning"); }
 			},
 		});
+	}
+
+	private forgeReview(ctx: ExtensionContext, spec: string) {
+		requireTool(this.current, "codeReview");
+		if (this.session || this.blocked()) throw new Error("Finish any walkthrough, edit proposals or code review first.");
+		if (spec.length > 512 || /[\x00-\x1f\x7f]/.test(spec)) throw new Error("Expected FORGE://OWNER/REPO/NUMBER or a pull/merge request link.");
+		if (!ctx.isIdle()) throw new Error("Wait for the current turn to finish, then try again.");
+		if (!this.pi.getActiveTools().includes("bash")) throw new Error("Forge reviews need the bash tool to run the forge's CLI and git fetch.");
+		this.pi.sendMessage({ customType: "pi-ide.forge-review", display: false, details: { spec }, content: forgeBrief(spec) }, { triggerTurn: true });
+		return `Asking ${ctx.model?.id ?? "the model"} to fetch ${spec} and start the review.`;
 	}
 
 	private async start(ctx: ExtensionContext, base: string, head: string, signal?: AbortSignal) {
@@ -150,6 +188,7 @@ export class CodeReview {
 
 	private cancel() {
 		clearTimeout(this.timer);
+		clearInterval(this.progress);
 		this.request?.abort();
 		this.reader?.abort();
 	}
@@ -178,7 +217,12 @@ export class CodeReview {
 		if (p.ended) return this.reset();
 		if (!this.scope(s, p.commit) || (!p.overview && !s.stops[p.index - 1])) return;
 		s.position = p;
-		if (p.index === old?.index && p.overview === old.overview && p.commit === old.commit) return;
+		if (p.index === old?.index && p.overview === old.overview && p.commit === old.commit) {
+			// Same hunk, but the editor lost its hint (for example a redraw): show the cached one again.
+			const hint = s.generation.hintCached(p.index);
+			if (!p.overview && p.hinted === false && hint !== undefined && s.generation.commitCached(p.commit) !== undefined) void this.present(s, p.index, hint);
+			return;
+		}
 		this.cancel();
 		s.generation.select(p.commit);
 		const explanation = s.generation.commitCached(p.commit);
@@ -225,7 +269,7 @@ export class CodeReview {
 		if (explanation === undefined) return;
 		const content = reviewPresentation({ explanation, hint });
 		try {
-			await s.client.callTool("codeReview", { action: "note", id: s.id, revision: pos.revision, note: content.note }, 3000);
+			await s.client.callTool("codeReview", { action: "note", id: s.id, revision: pos.revision, index, note: content.note }, 3000);
 		} catch { /* A stale editor hint must not cause another generation. */ }
 		if (this.session !== s || s.position?.commit !== pos.commit) return;
 		// The card's preview is the editor's hint; expanded, the commit explanation.
@@ -241,32 +285,65 @@ export class CodeReview {
 		const result = await ctx.modelRegistry.streamSimple(model, {
 			systemPrompt: kind === "branch" ? REVIEW_BRANCH_PROMPT : kind === "commit" ? REVIEW_COMMIT_PROMPT : REVIEW_HINT_PROMPT,
 			messages: [{ role: "user", content, timestamp: Date.now() }],
-		}, { signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]), maxTokens: prose ? 1536 : 256 }).result();
+		// Generous limits: reasoning models spend part of the budget thinking, and
+		// a long commit explanation can take well over a minute.
+		}, { signal: AbortSignal.any([signal, AbortSignal.timeout(prose ? 150000 : 60000)]), maxTokens: prose ? 4096 : 1024 }).result();
+		if (result.stopReason === "error" || result.stopReason === "aborted") {
+			signal.throwIfAborted();
+			throw new Error(result.errorMessage?.includes("timeout") || result.stopReason === "aborted" ? `The ${what} timed out.` : (result.errorMessage ?? `The ${what} failed.`));
+		}
 		signal.throwIfAborted();
 		if (this.session !== s) throw new Error("Review session changed.");
 		if (result.usage?.totalTokens) this.pi.appendUsage?.({ kind: "walkthrough", provider: result.provider, model: result.model, usage: result.usage, note: `Review ${what}` });
+		if (result.stopReason === "length") throw new Error(`The ${what} was cut off at the token limit.`);
 		if (result.stopReason !== "stop") throw new Error(`Model did not complete the ${what}.`);
 		return result.content.filter(p => p.type === "text").map(p => p.text).join("\n");
 	}
 
+	// Footer progress while generating: what is being prepared and for how long.
+	private track(s: Session, position: Snapshot, what: () => string) {
+		clearInterval(this.progress);
+		const started = Date.now();
+		const show = () => {
+			const p = s.position;
+			if (this.session !== s || !p || p.revision !== position.revision) return clearInterval(this.progress);
+			const detail = `preparing ${what()} · ${Math.round((Date.now() - started) / 1000)}s`;
+			if (p.overview) showPosition(s.ctx.ui, this.label(s, p.commit), undefined, detail);
+			else showPosition(s.ctx.ui, this.hunkLabel(s, p.index), undefined, detail);
+		};
+		show();
+		const handle = this.progress = setInterval(show, 1000);
+		// Stops only this request's ticker, never a newer one.
+		return () => { if (this.progress === handle) clearInterval(handle); };
+	}
+
 	private async explain(s: Session, position: Snapshot, refreshHint = false) {
 		const request = this.request = new AbortController();
+		const commitReady = () => s.generation.commitCached(position.commit) !== undefined;
+		const stop = this.track(s, position, () => !commitReady() ? (position.commit === 0 ? "branch explanation" : "commit explanation") : "hint");
 		try {
 			const explanation = await s.generation.commit(position.commit);
+			if (position.overview) stop();
 			if (this.session === s && s.position?.commit === position.commit && s.position.overview) {
 				showPosition(s.ctx.ui, this.label(s, position.commit), explanation);
 			}
 			if (request.signal.aborted || this.session !== s || position.overview) return;
 			const hint = await s.generation.hint(position.index, request.signal, refreshHint);
-			if (!request.signal.aborted) await this.present(s, position.index, hint);
+			if (request.signal.aborted) return;
+			stop();
+			await this.present(s, position.index, hint);
 		} catch (err) {
 			if (!request.signal.aborted && this.session === s) {
+				stop();
 				const p = s.position!;
-				if (p.overview) showPosition(s.ctx.ui, this.label(s, p.commit), s.generation.commitCached(p.commit));
-				else showPosition(s.ctx.ui, this.hunkLabel(s, p.index), undefined, false);
-				s.ctx.ui.notify(`Review navigation remains available. ${err instanceof Error ? err.message : String(err)}`, "warning");
+				const reason = err instanceof Error ? err.message : String(err);
+				// Stays in the footer until the next move, unlike the notification.
+				const failed = `failed: ${reason.replace(/\.$/, "")} · move or /ide-review explain to retry`;
+				if (p.overview) showPosition(s.ctx.ui, this.label(s, p.commit), s.generation.commitCached(p.commit), failed);
+				else showPosition(s.ctx.ui, this.hunkLabel(s, p.index), undefined, failed);
+				s.ctx.ui.notify(`Review navigation remains available. ${reason}`, "warning");
 			}
-		}
+		} finally { stop(); }
 	}
 
 }

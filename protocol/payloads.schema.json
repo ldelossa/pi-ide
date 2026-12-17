@@ -14,7 +14,8 @@
       "properties": {
         "id": { "type": "string" }, "revision": { "type": "integer", "minimum": 0 },
         "index": { "type": "integer", "minimum": 0 }, "commit": { "type": "integer", "minimum": 0 },
-        "overview": { "type": "boolean" }, "reviewed": { "type": "integer", "minimum": 0 }, "ended": { "type": "boolean" }
+        "overview": { "type": "boolean" }, "reviewed": { "type": "integer", "minimum": 0 }, "ended": { "type": "boolean" },
+        "hinted": { "type": "boolean" }
       }
     },
     "position": {
