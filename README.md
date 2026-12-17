@@ -131,8 +131,8 @@ Choosing the IDE does not authorize file navigation or edits.
 While the model prepares a walkthrough, the tool row shows the title and the stop being drafted.
 Pi waits for the complete list before asking for approval so you can see every location.
 Starting a walkthrough opens the first stop and begins its explanation immediately.
-With prefetch enabled and the editor note visible, a spinner replaces the panel’s left rail while Pi generates the explanation.
-When the answer is ready, the rail returns and the explanation appears above the prompt without repeating it in chat.
+With prefetch enabled and the editor note visible, the Pi footer shows the stop with “· preparing” while Pi generates the explanation.
+When it is ready, an explanation card appears in the chat without a model turn (see [Explanation cards](#explanation-cards)).
 Otherwise, Pi explains the first stop in chat.
 Ask Pi to go next, back, or directly to a numbered stop.
 Only Pi can create or replace a tour.
@@ -167,11 +167,23 @@ Pi may show “Operation aborted” and leave any already streamed text visible.
 Questions and explicit explanation requests are not interrupted.
 Pi keeps only the latest pending destination, and sending a question cancels that pending explanation.
 
-Returning to a stop in the editor shows its completed answer above the Pi prompt without another model call.
-The panel uses the available rows, leaving room for chat and the prompt.
+Returning to a stop in the editor places its card again, from the cache and without another model call, unless the latest card already is that stop.
 Use `/ide-answer` in Pi to read the full cached answer (`j`/`k` to scroll, `q` to close).
 Ask a question in chat to follow up, or run `:PiWalkExplain` in Neovim to request a fresh answer.
 The cache belongs to the active walkthrough and clears when it ends, is replaced or disconnects.
+
+### Explanation cards
+
+Code reviews and editor-note walkthroughs show their prose as cards in the Pi chat, not as a panel.
+Arriving at a hunk or stop whose content is ready places a card after you stay for about a second; skimming past places nothing.
+A card's title is the position, for example `Hunk 4/7 · search.js:16` or `Stop 3/5 · search.js:16`.
+Collapsed, it shows the same short note as the editor: the hunk hint or the stop note.
+The commit overview and All changes have no editor note, so their cards preview the first paragraph.
+Only the latest card expands with `Ctrl+O`, showing the full commit, branch or stop explanation; older cards stay at their note.
+Re-arriving where the latest card already is places nothing; coming back after other cards places a fresh card at the bottom.
+Typing a question places a pending card first, so a card always sits above the question about it.
+Cards are display-only: the model sees the latest card through Pi's hidden editor context and is told to build on it instead of restating it.
+While content is pending, the footer shows the position with “· preparing”.
 
 If the provider reports an exhausted usage quota, Pi pauses automatic explanations for the current walkthrough.
 You can still navigate and read the original notes.
@@ -292,7 +304,7 @@ Commit, file and hunk rows show Git insertion/deletion totals against that commi
 Icons and numeric columns stay fixed while labels truncate to fit, including Unicode paths.
 
 After a short pause on a commit overview or hunk, Pi generates larger prose about the complete commit: its goal or algorithm, how the files and hunks fit together, and supported concerns.
-That explanation is cached once per commit and remains in Pi and `/ide-answer` as you move between its hunks.
+That explanation is cached once per commit; it is the expanded body of each hunk's card and is readable with `/ide-answer` as you move between its hunks.
 Each opened hunk receives a separately generated, terse hint explaining how its changed lines contribute to the surrounding algorithm or goal.
 Hints use the commit explanation, pinned file context and selected patch, rather than repeating the commit summary or extracting its first paragraph.
 

@@ -9,6 +9,7 @@ import { IdeClient, isPidAlive, isPortListening, listLockfiles, type Lockfile, m
 import { registerReviewTools, Reviews } from "./reviews.ts";
 import { navigationSettings, registerEditorBufferTool, registerNavigationTools, Walkthrough } from "./editor-tools.ts";
 import { CodeReview } from "./code-review.ts";
+import { enableCards, flushCard } from "./walkthrough-panel.ts";
 import { registerLspTools } from "./lsp-tools.ts";
 import { createToolExposure, editorCapabilities, presentationGuidance } from "./tool-exposure.ts";
 
@@ -411,7 +412,14 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.on("input", () => walkthrough?.onUserInput());
+	// PoC: review and walkthrough explanations become collapsible chat cards.
+	enableCards(pi);
+
+	pi.on("input", () => {
+		// Place a pending explanation card above the question that refers to it.
+		flushCard();
+		walkthrough?.onUserInput();
+	});
 	pi.on("message_start", (event, ctx) => walkthrough?.onMessageStart(event, ctx));
 	pi.on("agent_end", (event, ctx) => walkthrough?.onAgentEnd(event, ctx));
 	pi.on("agent_settled", (event, ctx) => walkthrough?.onAgentSettled(event.aborted, ctx));

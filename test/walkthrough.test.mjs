@@ -4,7 +4,7 @@ import { setImmediate as drain } from "node:timers/promises";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Walkthrough } from "../editor-tools.ts";
-import { showPosition } from "../walkthrough-panel.ts";
+import { enableCards, showPosition } from "../walkthrough-panel.ts";
 
 const stop = (index, id = "tour") => ({
 	id, title: "RX", index, total: 10, path: "/src/rx.c", line: index, note: `Note ${index}`, noteShown: true, origin: "editor",
@@ -13,7 +13,8 @@ const stop = (index, id = "tour") => ({
 function fixture(t) {
 	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 	const visits = [], turns = [], chat = [];
-	const ui = { setWidget(key, widget) { this.widget = widget; } };
+	const statuses = [];
+	const ui = { setStatus(_key, text) { statuses.push(text); }, setWidget() { throw new Error("cards replace the widget"); } };
 	const walk = new Walkthrough({
 		appendEntry(type, data) {
 			assert.equal(type, "pi-ide.walkthrough-note");
@@ -31,47 +32,57 @@ function fixture(t) {
 		] }] }, idle);
 		walk.onAgentSettled(aborted, idle);
 	};
-	return { walk, visits, turns, chat, idle, busy, ui, start, finish, tick: () => t.mock.timers.tick(750) };
+	return { walk, visits, turns, chat, idle, busy, ui, statuses, start, finish, tick: () => t.mock.timers.tick(750) };
 }
 
-test("commit explanation panels use the full commit subject instead of a file/line label", () => {
+// Cards are the position view: a display-only entry per arrival plus a footer status.
+const cardLog = [];
+const cardPi = { registerEntryRenderer(_type, fn) { this.renderer = fn; }, appendEntry(_type, data) { cardLog.push(data); } };
+enableCards(cardPi);
+const plain = { fg: (_, text) => text, bg: (_, text) => text, bold: text => text };
+const renderCard = (data, expanded = false) => cardPi.renderer({ data }, { expanded }, plain).render(60).join("\n");
+const DWELL = 800;
+
+test("commit cards use the full commit subject instead of a file/line label", t => {
 	initTheme("dark", false);
-	const ui = { setWidget(_key, widget) { this.widget = widget; } };
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const statuses = [];
+	const ui = { setStatus(_k, text) { statuses.push(text); } };
 	showPosition(ui, { kind: "Commit", index: 2, total: 3, path: "Preserve send/receive ordering", line: 0 }, "The full commit algorithm.");
-	const view = ui.widget({ terminal: { rows: 30 }, requestRender() {} }, { fg: (_key, text) => text, bold: text => text });
-	const lines = view.render(100);
-	assert.match(lines[0], /Commit 2\/3.*Preserve send\/receive ordering/);
-	assert.doesNotMatch(lines[0], /:0/);
-	view.dispose();
+	t.mock.timers.tick(DWELL);
+	const card = cardLog.at(-1);
+	assert.match(card.title, /^Commit 2\/3 · Preserve send\/receive ordering$/);
+	assert.doesNotMatch(card.title, /:0/);
+	assert.match(renderCard(card), /The full commit algorithm\./);
+	assert.equal(statuses.at(-1), card.title);
+	showPosition(ui);
 });
 
-test("peek visits are session-only; the cached panel and local reader do not replay an answer in chat", async (t) => {
+test("peek visits are session-only; the cached card and local reader do not replay an answer in chat", async (t) => {
 	initTheme("dark", false);
-	const { walk, idle, visits, turns, chat, ui, tick, finish } = fixture(t);
+	const { walk, idle, visits, turns, chat, ui, tick, finish, statuses } = fixture(t);
 	const tui = { terminal: { rows: 22 }, requestRender() {} };
-	const theme = { fg: (_, text) => text, bold: (text) => text };
-	const render = () => ui.widget(tui, theme).render(36);
 	walk.update({ ...stop(1), origin: "pi" }, idle);
 	walk.arrival();
 	finish("Saved answer: " + "🚀 packet data. ".repeat(50) + "Last word");
+	const before = cardLog.length;
 	for (const i of [4, 3, 2, 1]) walk.update(stop(i), idle);
 	tick();
+	t.mock.timers.tick(DWELL);
 	assert.deepEqual(visits, [1, 4, 3, 2, 1]);
 	assert.deepEqual(chat, []);
 	assert.deepEqual(turns, []);
-	const panel = render();
-	assert.match(panel.join("\n"), /cached.*\n.*Saved answer/);
-	assert.match(panel.at(-1), /ide-answer/);
-	assert.ok(panel.length > 8 && panel.length <= 11 && panel.every(line => visibleWidth(line) <= 36));
-	assert.ok(panel.every(line => line.startsWith("│ ")));
-	tui.terminal.rows = 55;
-	assert.match(render().join("\n"), /Last word/);
-	assert.doesNotMatch(render().join("\n"), /ide-answer/);
-	tui.terminal.rows = 22;
+	// Skimming 4 → 3 → 2 placed nothing; staying on stop 1 placed its cached card.
+	assert.deepEqual(cardLog.slice(before).map(c => c.title), ["Stop 1/10 · rx.c:1"]);
+	const card = cardLog.at(-1);
+	assert.equal(card.summary, "Note 1");
+	assert.match(card.prose, /^Saved answer[\s\S]*Last word$/);
+	assert.match(renderCard(card), /Note 1[\s\S]*Ctrl\+O for more/);
+	assert.match(renderCard(card, true), /Last word/);
 	assert.doesNotMatch(walk.context(), /hidden reasoning/);
 	let closed = false;
 	ui.custom = async factory => {
-		const reader = factory(tui, theme, {}, () => { closed = true; });
+		const reader = factory(tui, plain, {}, () => { closed = true; });
 		for (let i = 0; i < 80; i++) reader.handleInput("j");
 		assert.match(reader.render(36).join("\n"), /Last word/);
 		reader.handleInput("q");
@@ -79,61 +90,40 @@ test("peek visits are session-only; the cached panel and local reader do not rep
 	await walk.showCached(idle);
 	assert.ok(closed);
 	walk.onUserInput();
-	assert.equal(ui.widget, undefined);
+	assert.equal(statuses.at(-1), undefined, "typing clears the position status");
 	assert.match(walk.context(), /Saved answer/);
 	walk.update(stop(1, "replacement"), idle);
-	assert.doesNotMatch(render().join("\n"), /cached|Saved answer/);
+	t.mock.timers.tick(DWELL);
+	assert.ok(!cardLog.slice(before + 1).some(c => /Saved answer/.test(c.prose ?? "")), "a replacement tour does not reuse old answers");
 	assert.doesNotMatch(walk.context(), /Saved answer/);
 	walk.update({ ...stop(2, "replacement"), noteShown: false }, idle);
-	assert.equal(ui.widget, undefined);
 	assert.equal(chat.length, 1);
 	assert.equal(chat[0].display, true);
 	assert.match(chat[0].content, /Note 2/);
 	walk.reset();
 });
 
-function mountPanel(ui) {
-	let widget;
-	const tui = { terminal: { rows: 30 }, renders: 0, requestRender() { this.renders++; } };
-	const theme = { fg: (_, text) => text, bold: text => text };
-	ui.setWidget = (_, factory) => {
-		widget?.dispose();
-		widget = factory?.(tui, theme);
-	};
-	return { tui, panel: (width = 80) => widget?.render(width).join("\n") };
-}
-
-test("the spinner takes one rail cell, preserves the status and stops on replacement or removal", t => {
-	const { ui } = fixture(t);
-	const { tui, panel } = mountPanel(ui);
+test("the footer status shows the position and pending state, and clears on removal", t => {
+	const { ui, statuses } = fixture(t);
 	const location = { ...stop(1), path: "/src/" + "長い名前".repeat(10) + ".c" };
+	const before = cardLog.length;
 	showPosition(ui, location, undefined, true);
-	assert.match(panel(40), /^⠋ Stop 1\/10 .* · Generating$/);
-	for (let i = 0; i < 10; i++) {
-		const before = panel();
-		for (const width of [0, 1, 2, 3, 16, 32, 40, 80]) {
-			assert.ok(visibleWidth(panel(width)) <= width);
-			assert.doesNotMatch(panel(width), /\n/);
-		}
-		t.mock.timers.tick(100);
-		assert.notEqual(panel()[0], before[0]);
-		assert.equal(panel().slice(1), before.slice(1));
-	}
-	assert.equal(tui.renders, 10);
-	showPosition(ui, location);
-	assert.match(panel(), /^│ Stop/);
-	t.mock.timers.tick(500);
-	assert.equal(tui.renders, 10);
+	assert.match(statuses.at(-1), /^Stop 1\/10 · .* · preparing$/);
+	t.mock.timers.tick(2000);
+	assert.equal(cardLog.length, before, "no card until content is ready");
+	showPosition(ui, location, "Ready now.");
+	assert.match(statuses.at(-1), /^Stop 1\/10 · [^·]*$/);
 	showPosition(ui, location, undefined, true);
 	showPosition(ui);
-	t.mock.timers.tick(500);
-	assert.equal(tui.renders, 10);
+	t.mock.timers.tick(2000);
+	assert.equal(statuses.at(-1), undefined);
+	assert.equal(cardLog.length, before, "removal cancels a pending card");
 });
 
 for (const move of [false, true]) {
-	test(`prefetch fills the first panel without a revisit and respects early navigation (move=${move})`, async t => {
+	test(`prefetch places the first card without a revisit and respects early navigation (move=${move})`, async t => {
 		initTheme("dark", false);
-		const { walk, idle, ui, turns, chat, tick } = fixture(t);
+		const { walk, idle, ui, turns, chat, tick, statuses } = fixture(t);
 		const stops = [1, 2].map(index => ({ ...stop(index), total: 2 }));
 		const jobs = new Map();
 		const ctx = { ...idle, model: {}, modelRegistry: {
@@ -144,59 +134,55 @@ for (const move of [false, true]) {
 				return { result: () => promise };
 			},
 		} };
-		const { tui, panel } = mountPanel(ui);
+		const before = cardLog.length;
 		walk.update({ ...stops[0], origin: "pi" }, ctx);
 		walk.startPrefetch("tour", "RX", stops, ctx, () => false);
 		const result = walk.arrival({ id: "tour", stop: stops[0], total: 2 });
 		assert.equal(result.terminate, true);
 		assert.doesNotMatch(result.content[0].text, /Explain this stop now/);
-		assert.match(panel(), /^⠋ Stop 1\/2 .* · Generating$/);
+		assert.match(statuses.at(-1), /^Stop 1\/2 .* · preparing$/);
 		assert.equal(jobs.size, 0);
 		walk.onAgentSettled(false, ctx);
 		assert.deepEqual([...jobs.keys()], [1, 2]);
 		if (move) {
 			walk.update(stops[1], ctx);
-			assert.match(panel(), /^⠋ Stop 2\/2 .*Generating/);
+			assert.match(statuses.at(-1), /^Stop 2\/2 .* · preparing$/);
 			tick();
 		} else {
 			walk.update({ ...stops[0], change: "visibility", peekVisible: false }, ctx);
 			tick();
-			assert.equal(tui.renders, 0);
-			assert.equal(panel(), undefined);
 			walk.update({ ...stops[0], change: "visibility", peekVisible: true }, ctx);
-			t.mock.timers.tick(100);
-			assert.match(panel(), /^⠙ Stop 1\/2 .*Generating/);
+			assert.match(statuses.at(-1), /^Stop 1\/2 .* · preparing$/);
 		}
 		jobs.get(1)();
 		await drain();
-		if (move) {
-			assert.match(panel(), /Stop 2\/2 .*Generating/);
-			assert.doesNotMatch(panel(), /Answer 1/);
-		} else {
-			assert.match(panel(), /Stop 1\/2 .*cached\n│ Answer 1/);
+		t.mock.timers.tick(DWELL);
+		if (move) assert.equal(cardLog.length, before, "an answer for a stop you left places nothing");
+		else {
+			assert.deepEqual(cardLog.slice(before).map(c => [c.title, c.prose]), [["Stop 1/2 · rx.c:1", "Answer 1"]]);
 			assert.match(walk.context(), /Answer 1/);
 		}
 		jobs.get(2)();
 		await drain();
-		assert.match(panel(), move ? /Answer 2/ : /Answer 1/);
-		assert.match(panel(), /^│ Stop .*cached/);
-		const renders = tui.renders;
-		tick();
-		assert.equal(tui.renders, renders);
+		t.mock.timers.tick(DWELL);
+		assert.equal(cardLog.at(-1).prose, move ? "Answer 2" : "Answer 1");
+		assert.equal(cardLog.length - before, 1, "one card per arrival");
 		assert.equal(turns.length + chat.length, 0);
 		walk.reset();
 	});
 }
 
 test("prefetch falls back to the first chat explanation when the editor cannot show the note", t => {
-	const { walk, idle, ui } = fixture(t);
+	const { walk, idle } = fixture(t);
 	const first = { ...stop(1), origin: "pi", noteShown: false };
+	const before = cardLog.length;
 	walk.update(first, idle);
 	walk.startPrefetch("tour", "RX", [first], { ...idle, model: {} }, () => false);
 	const result = walk.arrival({ id: "tour", stop: first, total: 1 });
 	assert.equal(result.terminate, undefined);
 	assert.match(result.content[0].text, /Explain this stop now/);
-	assert.equal(ui.widget, undefined);
+	t.mock.timers.tick(DWELL);
+	assert.equal(cardLog.length, before);
 	walk.reset();
 });
 
@@ -238,4 +224,75 @@ test("moving back during cancellation retries the uncached target, never the par
 	assert.doesNotMatch(walk.context(), /Incomplete/);
 	finish("Finished reply");
 	assert.match(walk.context(), /Finished reply/);
+});
+
+test("explanation cards: placed after a short dwell, once per arrival, collapsed to the note with Ctrl+O for more", async t => {
+	initTheme("dark", false);
+	// Clear state left by earlier tests before mocking timers: Node's timer mock
+	// mis-handles clearing a timer created under a previous test's mock.
+	showPosition({ setStatus() {} });
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { enableCards, flushCard, latestCard } = await import("../walkthrough-panel.ts");
+	const entries = [];
+	const pi = { registerEntryRenderer(_type, fn) { this.renderer = fn; }, appendEntry(type, data) { entries.push({ type, data }); } };
+	enableCards(pi);
+	const statuses = [];
+	const ui = { setStatus(_k, text) { statuses.push(text); }, setWidget() { throw new Error("cards replace the widget"); } };
+	const at = (index, note) => ({ index, total: 5, path: "/src/search.js", line: index * 4, note });
+	// Content not ready yet: only the footer status, no card.
+	showPosition(ui, at(1, "Counter note."), undefined, true);
+	t.mock.timers.tick(2000);
+	assert.equal(entries.length, 0);
+	assert.match(statuses.at(-1), /Stop 1\/5 · search\.js:4 · preparing/);
+	// Ready: placed after the dwell, collapsed to the editor's note.
+	showPosition(ui, at(1, "Counter note."), "Full explanation of the counter.");
+	assert.equal(entries.length, 0);
+	t.mock.timers.tick(800);
+	assert.equal(entries.length, 1);
+	const { serial, ...card } = entries[0].data;
+	assert.deepEqual(card, { title: "Stop 1/5 · search.js:4", summary: "Counter note.", prose: "Full explanation of the counter." });
+	assert.match(serial, /^\d+-[0-9a-z]+-\d+$/, "process-unique serial");
+	assert.equal(latestCard().prose, "Full explanation of the counter.");
+	const theme = { fg: (_, text) => text, bg: (_, text) => text, bold: text => text };
+	const collapsed = pi.renderer({ data: entries[0].data }, { expanded: false }, theme).render(60).join("\n");
+	assert.match(collapsed, /Stop 1\/5 · search\.js:4[\s\S]*Counter note\.[\s\S]*Ctrl\+O for more/);
+	assert.doesNotMatch(collapsed, /Full explanation/);
+	const expanded = pi.renderer({ data: entries[0].data }, { expanded: true }, theme).render(60).join("\n");
+	assert.match(expanded, /Counter note\.[\s\S]*Full explanation of the counter\./);
+	assert.match(expanded, /Counter note\.\s*\n\s*\n\s*Full explanation/, "a blank line separates the note from the explanation");
+	assert.doesNotMatch(expanded, /Ctrl\+O/);
+	// Re-arriving where the latest card is places nothing.
+	showPosition(ui, at(1, "Counter note."), "Full explanation of the counter.");
+	t.mock.timers.tick(2000);
+	assert.equal(entries.length, 1);
+	// Skimming: only the stop you stay on gets a card.
+	showPosition(ui, at(2, "Entry note."), "Entry explanation.");
+	t.mock.timers.tick(300);
+	showPosition(ui, at(3, "Cancel note."), "Cancel explanation.");
+	t.mock.timers.tick(300);
+	showPosition(ui, at(4, "Error note."), "Error explanation.");
+	t.mock.timers.tick(800);
+	assert.deepEqual(entries.map(e => e.data.summary), ["Counter note.", "Error note."]);
+	// Ctrl+O is global, but only the latest card expands; older ones stay at their note.
+	const older = pi.renderer({ data: entries[0].data }, { expanded: true }, theme).render(60).join("\n");
+	assert.match(older, /Counter note\./);
+	assert.doesNotMatch(older, /Full explanation|Ctrl\+O/);
+	const newest = pi.renderer({ data: entries[1].data }, { expanded: true }, theme).render(60).join("\n");
+	assert.match(newest, /Error note\.[\s\S]*Error explanation\./);
+	// A card restored from an earlier session never counts as the latest.
+	assert.doesNotMatch(pi.renderer({ data: { ...entries[1].data, serial: "old-1" } }, { expanded: true }, theme).render(60).join("\n"), /Error explanation/);
+	// Coming back after other cards places a fresh preview at the bottom.
+	showPosition(ui, at(1, "Counter note."), "Full explanation of the counter.");
+	// A question before the dwell flushes the card so it sits above the question.
+	flushCard();
+	assert.deepEqual(entries.map(e => e.data.summary), ["Counter note.", "Error note.", "Counter note."]);
+	// A commit overview has no editor note: its preview is the first paragraph.
+	showPosition(ui, { kind: "Commit", index: 2, total: 3, path: "Cancel superseded requests", line: 0 }, "First paragraph here.\n\nSecond paragraph.");
+	t.mock.timers.tick(800);
+	const overview = pi.renderer({ data: entries.at(-1).data }, { expanded: false }, theme).render(60).join("\n");
+	assert.match(overview, /Commit 2\/3 · Cancel superseded requests[\s\S]*First paragraph here\.[\s\S]*Ctrl\+O for more/);
+	assert.doesNotMatch(overview, /Second paragraph/);
+	showPosition(ui);
+	assert.equal(statuses.at(-1), undefined);
+	assert.equal(latestCard(), undefined);
 });

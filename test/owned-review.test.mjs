@@ -96,3 +96,30 @@ test("disconnect and failed startup leave no owned buffers, orphaned tabs or cla
 	assert.deepEqual(await env.buffers(),[]);
 	assert.equal(await env.remote("(function() local n=0;for _,b in ipairs(vim.api.nvim_list_bufs()) do if vim.api.nvim_buf_is_loaded(b) and vim.api.nvim_buf_get_name(b)=='' then n=n+1 end end;return n end)()"),'0');
 });
+
+test("revisiting commits in paired layouts never collides with names left behind by renaming role buffers", options, async t => {
+	const env = await fixture(t), { call, range, runLua, remote } = env;
+	await call("start", undefined, { range });
+	await call("jump", 0, { index: 4 });
+	await runLua(`review=require('pi-ide.code_review');owned=require('pi-ide.owned_buffers');failures={}
+		local notify=vim.notify;vim.notify=function(m,...) if tostring(m):find('unavailable') then failures[#failures+1]=tostring(m) end;return notify(m,...) end
+		vim.cmd('PiReview layout stacked')`);
+	// A deterministic walk that renames the parent and deleted-file buffers back and forth.
+	let seed = 7;
+	const rnd = n => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+	for (let i = 0; i < 120; i++) {
+		const choice = rnd(3);
+		const lua = choice === 0 ? `review.command('commit', ${rnd(4)})` : choice === 1 ? `review.command('jump', ${1 + rnd(12)})`
+			: `review.command('${["next", "back", "overview"][rnd(3)]}')`;
+		await runLua(lua);
+		if (i % 40 === 20) await runLua(`vim.cmd('PiReview layout ${["split", "stacked"][rnd(2)]}')`);
+	}
+	const state = JSON.parse(await remote(`(function() local strays={}
+		for _,b in ipairs(vim.api.nvim_list_bufs()) do local n=vim.api.nvim_buf_get_name(b)
+			if n:find('pi%-ide://',1) and not owned.info(b) then strays[#strays+1]=n end end
+		return vim.json.encode({strays=strays,failures=failures,active=review.active()}) end)()`));
+	assert.deepEqual(state.strays, [], "renames leave no stale pi-ide:// buffers");
+	assert.deepEqual(state.failures, [], "paired layouts always attach");
+	assert.equal(state.active, true);
+	await runLua("vim.cmd('PiReview end')");
+});

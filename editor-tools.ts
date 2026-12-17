@@ -507,7 +507,7 @@ export class Walkthrough {
 		// The panel owns the first explanation. Mixed tool batches can still
 		// get a follow-up, so identify the panel in the result as well.
 		if (first && this.prefetch?.id === first.id && this.panel) {
-			return { ...textResult(`${heading}\nThe walkthrough panel is preparing the explanation.`), terminate: true };
+			return { ...textResult(`${heading}\nThe explanation card for this stop is being prepared.`), terminate: true };
 		}
 		if (!first && stop && this.prefetch && this.panel && this.answers.has(stop.index)) {
 			return textResult(`${heading}\nThe full cached explanation is displayed in Pi. Acknowledge the move briefly without repeating it, then wait.`);
@@ -527,7 +527,7 @@ export class Walkthrough {
 	context(): string | null {
 		if (!this.active) return null;
 		const previousExplanation = this.explaining ? undefined : this.answers.get(this.active.index);
-		return `<ide_walkthrough>\nUse navigate_walkthrough only for user-requested movement, peek visibility, status or ending the tour. Unrelated questions are not walkthrough requests. Jump by index only on explicit request. Never silently skip an unreachable stop. It reveals the stop itself. Do not call reveal_file to advance or repeat it. Questions do not move the tour.\nStops may be reached out of order when the user jumps in the editor. Do not treat an unvisited earlier stop as a mistake. This is live position data, not a request to explain a new stop or change the subject.\n${JSON.stringify({ ...this.active, previousExplanation }).replaceAll("<", "\\u003c")}\n</ide_walkthrough>`;
+		return `<ide_walkthrough>\nUse navigate_walkthrough only for user-requested movement, peek visibility, status or ending the tour. Unrelated questions are not walkthrough requests. Jump by index only on explicit request. Never silently skip an unreachable stop. It reveals the stop itself. Do not call reveal_file to advance or repeat it. Questions do not move the tour.\nStops may be reached out of order when the user jumps in the editor. Do not treat an unvisited earlier stop as a mistake. This is live position data, not a request to explain a new stop or change the subject. A previousExplanation is on the user's screen as the latest card in the chat (collapsed it shows the stop note; expanded, the explanation): build on it, do not restate it, and answer the actual question.\n${JSON.stringify({ ...this.active, previousExplanation }).replaceAll("<", "\\u003c")}\n</ide_walkthrough>`;
 	}
 }
 
@@ -591,7 +591,7 @@ export function registerNavigationTools(pi: ExtensionAPI, currentClient: () => I
 		},
 		description: "Guide the user through verified source locations in the IDE, one stop at a time. Start at stop 1 after the user chooses an IDE walkthrough.",
 		promptSnippet: "Start an interactive, user-paced code walkthrough in the connected IDE.",
-		promptGuidelines: ["Call start_walkthrough on its own. If the walkthrough panel is preparing the explanation, do not repeat it in chat or advance. If the tool asks you to explain stop 1, explain the code in the same response, not just the tour overview or navigation instructions."],
+		promptGuidelines: ["Call start_walkthrough on its own. If an explanation card is being prepared, do not repeat it in chat or advance. If the tool asks you to explain stop 1, explain the code in the same response, not just the tour overview or navigation instructions."],
 		parameters: objectSchema({
 			title: { type: "string", minLength: 1, maxLength: 180 },
 			stops: { type: "array", minItems: 1, maxItems: 100, items: objectSchema({ ...locationFields,
