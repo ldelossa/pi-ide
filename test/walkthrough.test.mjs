@@ -4,7 +4,7 @@ import { setImmediate as drain } from "node:timers/promises";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Walkthrough } from "../editor-tools.ts";
-import { enableCards, showPosition } from "../walkthrough-panel.ts";
+import { enableCards, showPosition, toggleLatestCard } from "../walkthrough-panel.ts";
 
 const stop = (index, id = "tour") => ({
 	id, title: "RX", index, total: 10, path: "/src/rx.c", line: index, note: `Note ${index}`, noteShown: true, origin: "editor",
@@ -295,4 +295,42 @@ test("explanation cards: placed after a short dwell, once per arrival, collapsed
 	showPosition(ui);
 	assert.equal(statuses.at(-1), undefined);
 	assert.equal(latestCard(), undefined);
+});
+
+test("a collapsed card previews the first real paragraph, skipping leading Markdown headings", t => {
+	initTheme("dark", false);
+	const prose = "## Purpose and scope\n\nCommit `f7367e9` refactors the expected IPsec key count.\n\n## Algorithm\n\nIt counts ingress separately.";
+	const collapsed = renderCard({ title: "Commit 1/4 · ipsec", prose, serial: undefined });
+	assert.match(collapsed, /refactors the expected IPsec key count/);
+	assert.doesNotMatch(collapsed, /Purpose and scope/);
+	assert.doesNotMatch(collapsed, /counts ingress separately/, "only the first paragraph");
+	// A heading on the paragraph's first line is dropped too; text-only prose is unchanged.
+	assert.match(renderCard({ title: "T", prose: "### Goal\nKeep totals stable.\n\nMore." }), /Keep totals stable\./);
+	assert.match(renderCard({ title: "T", prose: "Plain first.\n\nSecond." }), /Plain first\./);
+});
+
+test("the editor's explanation key flips only the latest card, independently of Pi's Ctrl+O, and redraws", t => {
+	initTheme("dark", false);
+	enableCards(cardPi);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const statuses = [];
+	const ui = { setStatus(_k, text) { statuses.push(text); } };
+	assert.equal(toggleLatestCard(ui), false, "no card yet");
+	showPosition(ui, { kind: "Commit", index: 1, total: 2, path: "First", line: 0 }, "First explanation.\n\nMore detail one.");
+	t.mock.timers.tick(DWELL);
+	const older = cardLog.at(-1);
+	showPosition(ui, { kind: "Commit", index: 2, total: 2, path: "Second", line: 0 }, "Second explanation.\n\nMore detail two.");
+	t.mock.timers.tick(DWELL);
+	const latest = cardLog.at(-1);
+	assert.doesNotMatch(renderCard(latest), /More detail two/);
+	const before = statuses.length;
+	assert.equal(toggleLatestCard(ui), true);
+	assert.ok(statuses.length > before, "a status write makes Pi redraw");
+	assert.equal(statuses.at(-1), latest.title, "the status itself is unchanged");
+	assert.match(renderCard(latest), /More detail two/, "expanded without Ctrl+O");
+	assert.doesNotMatch(renderCard(older, true), /More detail one/, "older cards never expand");
+	assert.doesNotMatch(renderCard(latest, true), /More detail two/, "with Pi's Ctrl+O on, the key collapses it instead");
+	toggleLatestCard(ui);
+	assert.doesNotMatch(renderCard(latest), /More detail two/);
+	showPosition(ui);
 });

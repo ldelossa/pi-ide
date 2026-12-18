@@ -38,10 +38,12 @@ test("]u and [u move to the nearest unreviewed hunk in the current scope, withou
 	await e.runLua("review.command('overview')");
 	pos = await e.key("]u");
 	assert.equal(pos.index, 1);
-	// All changes is its own scope: choosing it from a hunk opens its first hunk.
+	// All changes is its own scope: choosing it opens its overview, and ]u enters its first hunk.
 	const commitStops = e.range.commits.reduce((n, c) => n + c.hunks.length, 0);
 	await e.runLua("review.command('commit', 0)");
 	pos = await e.status();
+	assert.equal(pos.overview, true); assert.equal(pos.commit, 0);
+	pos = await e.key("]u");
 	assert.equal(pos.index, commitStops + 1);
 	pos = await e.call("mark", pos.revision);
 	pos = await e.key("]u");

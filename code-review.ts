@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IdeClient } from "./client.ts";
-import { decodeEditor, objectSchema, positive, requireTool, textResult } from "./editor-tools.ts";
+import { decodeEditor, navigationSettings, objectSchema, positive, requireTool, textResult } from "./editor-tools.ts";
 import { reviewRange, type ReviewRange } from "./review-range.ts";
 import { REVIEW_BRANCH_PROMPT, REVIEW_COMMIT_PROMPT, REVIEW_HINT_PROMPT } from "./review-explanation.ts";
 import { ReviewGeneration, type ReviewGenerationKind } from "./review-generation.ts";
@@ -16,6 +16,8 @@ type Answer = { explanation: string; hint?: string };
 type Session = {
 	id: string; client: IdeClient; range: ReviewRange; stops: ReviewRange["commits"][number]["hunks"];
 	ctx: ExtensionContext; position?: Snapshot; generation: ReviewGeneration; paused?: boolean;
+	// Background generation of every commit explanation and commit hunk hint.
+	prefetch?: boolean;
 };
 
 // Commit prose stays in Pi; the independently authored hint goes to the editor.
@@ -24,6 +26,9 @@ export function reviewPresentation(answer: Answer, editor = true) {
 }
 
 const actions = ["next", "back", "jump", "mark", "overview", "status", "end"];
+// Prefetch everything up to this many model calls; beyond it, every commit
+// explanation plus a moving window of the nearest hints.
+const PREFETCH_ALL = 60, PREFETCH_WINDOW = 20;
 
 // A forge change request: forge://OWNER/REPO/NUMBER[/COMMIT] or a web link.
 // The extension never talks to a forge itself; the model resolves the request
@@ -97,6 +102,8 @@ export class CodeReview {
 						this.cancel();
 						s.ctx = ctx;
 						if (s.position.overview) s.generation.forgetCommit(s.position.commit);
+						// An explicit request also resumes work paused by a model change.
+						if (s.paused) { s.paused = false; if (s.prefetch) s.generation.startPrefetch(); }
 						void this.explain(s, s.position, true);
 						return;
 					}
@@ -126,11 +133,19 @@ export class CodeReview {
 		// Stop numbers match Neovim: per-commit hunks, then All changes hunks.
 		const stops = [...range.commits.flatMap(c => c.hunks), ...(range.all?.hunks ?? [])];
 		const commitStops = range.commits.reduce((n, c) => n + c.hunks.length, 0);
+		const prefetch = navigationSettings(ctx.cwd).reviewPrefetch;
+		// Large ranges prefetch every explanation but only a moving window of hints.
+		const window = range.commits.length + commitStops > PREFETCH_ALL ? PREFETCH_WINDOW : undefined;
+		const generationNote = !prefetch
+			? "Pi generates a full explanation for each visited commit (and one for the whole branch in All changes) and a separate hint for each opened hunk. Cached revisits do not regenerate either."
+			: window
+				? `Pi generates, in the background, a full explanation for every commit (${range.commits.length} model calls) and hints for the ${window} commit hunks nearest to where you are, moving with you, at most two calls at once. This range is large, so other hints are generated as you approach them. All changes is explained only when opened. Set "reviewPrefetch": false to generate only on visit.`
+				: `Pi generates, in the background, a full explanation for every commit and a separate hint for every commit hunk (${range.commits.length + commitStops} model calls, at most two at once, nearest first). All changes is explained only when opened. Cached revisits do not regenerate. Set "reviewPrefetch": false to generate only on visit.`;
 		const approved = await ctx.ui.confirm("Start local code review?", [
 			range.root, `${range.base.slice(0, 10)}..${range.head.slice(0, 10)} · ${range.commits.length} commits · ${commitStops} hunks`
 				+ (range.all ? ` · All changes: ${range.all.hunks.length} hunks` : ""),
 			"Opening hunks switches this checkout (all tabs and terminals) to the selected commit, without further prompts. End restores the original branch or commit if clean.",
-			"Pi generates a full explanation for each visited commit (and one for the whole branch in All changes) and a separate hint for each opened hunk. Cached revisits do not regenerate either.",
+			generationNote,
 			`Commit messages, patches and bounded pinned-file context from this range, including related unvisited hunks, may be sent to ${ctx.model?.id ?? "the selected model"} for explanations and use quota. No publishing.`,
 			...range.commits.map(c => `${c.oid.slice(0, 8)}  ${c.subject}`),
 		].join("\n"));
@@ -143,6 +158,8 @@ export class CodeReview {
 		try {
 			const result = await client.callTool("codeReview", { action: "start", id: s.id, range }, 20000);
 			this.update(decodeEditor<Snapshot>(result));
+			// Background work starts only after the editor accepted the review.
+			if (prefetch && this.session === s) { s.prefetch = true; s.generation.startPrefetch(s.position?.overview === false ? s.position.index : undefined, window); }
 		} catch (error) {
 			if (this.session === s) this.reset();
 			throw error;
@@ -225,6 +242,8 @@ export class CodeReview {
 		}
 		this.cancel();
 		s.generation.select(p.commit);
+		// Prefetched hints follow the user: nearest to this hunk (or this commit's first) first.
+		s.generation.focus(p.commit, p.overview ? undefined : p.index);
 		const explanation = s.generation.commitCached(p.commit);
 		if (p.overview) showPosition(s.ctx.ui, this.label(s, p.commit), explanation, !explanation && !s.paused);
 		else showPosition(s.ctx.ui, this.hunkLabel(s, p.index), undefined, !s.paused);
@@ -300,21 +319,40 @@ export class CodeReview {
 		return result.content.filter(p => p.type === "text").map(p => p.text).join("\n");
 	}
 
+	// The same progress in the editor's source/overview header. Neovim accepts
+	// it only for the open hunk or overview; errors (stale, busy) are ignored.
+	private editorProgress(s: Session, position: Snapshot, text: string) {
+		const progress = text.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 120);
+		void s.client.callTool("codeReview", { action: "progress", id: s.id, revision: position.revision, commit: position.commit,
+			overview: position.overview, ...(position.overview ? {} : { index: position.index }), progress }, 2000).catch(() => {});
+	}
+
 	// Footer progress while generating: what is being prepared and for how long.
+	// The editor shows it too once the wait passes 1.5 s, so fast hints never flash.
+	// stop(clear) ends this request's ticker; clear=false keeps the editor text
+	// for a failure message that replaces it.
 	private track(s: Session, position: Snapshot, what: () => string) {
 		clearInterval(this.progress);
 		const started = Date.now();
+		let sent = false, stopped = false;
 		const show = () => {
 			const p = s.position;
-			if (this.session !== s || !p || p.revision !== position.revision) return clearInterval(this.progress);
+			// The same position (a mark only bumps the revision) keeps counting.
+			if (this.session !== s || !p || p.index !== position.index || p.overview !== position.overview || p.commit !== position.commit) return clearInterval(this.progress);
 			const detail = `preparing ${what()} · ${Math.round((Date.now() - started) / 1000)}s`;
 			if (p.overview) showPosition(s.ctx.ui, this.label(s, p.commit), undefined, detail);
 			else showPosition(s.ctx.ui, this.hunkLabel(s, p.index), undefined, detail);
+			if (Date.now() - started >= 1500) { sent = true; this.editorProgress(s, position, detail); }
 		};
 		show();
 		const handle = this.progress = setInterval(show, 1000);
 		// Stops only this request's ticker, never a newer one.
-		return () => { if (this.progress === handle) clearInterval(handle); };
+		return (clear = true) => {
+			if (stopped) return;
+			stopped = true;
+			if (this.progress === handle) clearInterval(handle);
+			if (clear && sent) this.editorProgress(s, position, "");
+		};
 	}
 
 	private async explain(s: Session, position: Snapshot, refreshHint = false) {
@@ -334,9 +372,13 @@ export class CodeReview {
 			await this.present(s, position.index, hint);
 		} catch (err) {
 			if (!request.signal.aborted && this.session === s) {
-				stop();
+				stop(false);
 				const p = s.position!;
 				const reason = err instanceof Error ? err.message : String(err);
+				// The editor keeps a short failure in its header until the next move; the
+				// reason is in Pi's status line.
+				const item = commitReady() ? "hint" : position.commit === 0 ? "branch explanation" : "commit explanation";
+				this.editorProgress(s, position, `${item} failed · move or /ide-review explain`);
 				// Stays in the footer until the next move, unlike the notification.
 				const failed = `failed: ${reason.replace(/\.$/, "")} · move or /ide-review explain to retry`;
 				if (p.overview) showPosition(s.ctx.ui, this.label(s, p.commit), s.generation.commitCached(p.commit), failed);

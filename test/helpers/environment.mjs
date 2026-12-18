@@ -25,7 +25,10 @@ async function setup(t, pluginDir, settings, { piArgs = [], editorOnly = false }
 	const lockDir = join(root, "locks");
 	const socket = join(root, "nvim.sock");
 	await Promise.all([mkdir(workspace), mkdir(agentDir), mkdir(lockDir)]);
-	if (settings) await writeFile(join(agentDir, "settings.json"), JSON.stringify(settings));
+	// Review prefetching is on by default; most tests script exact model calls,
+	// so it is off unless a test opts in with "pi-ide": { reviewPrefetch: true }.
+	const ide = { reviewPrefetch: false, ...(settings?.["pi-ide"] ?? {}) };
+	await writeFile(join(agentDir, "settings.json"), JSON.stringify({ ...(settings ?? {}), "pi-ide": ide }));
 	const env = { ...process.env, PI_IDE_LOCK_DIR: lockDir, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1", PI_IDE_STATE_DIR: join(root, "state") };
 	delete env.NVIM;
 	const nvim = spawn(nvimBin, ["--headless", "-u", "NONE", "-i", "NONE", "--listen", socket,

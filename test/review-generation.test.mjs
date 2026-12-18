@@ -138,3 +138,149 @@ test("All changes has its own branch prose and combined hunk hints, separate fro
 	assert.equal(engine.hintCached(5), undefined);
 	assert.equal(engine.hintCached(1), "Combined hint 1.");
 });
+
+// A controllable model: every call waits until released, so tests can observe concurrency and order.
+function manual() {
+	const calls = [];
+	let active = 0, peak = 0;
+	const generate = (kind, data, signal) => new Promise((resolve, reject) => {
+		active++; peak = Math.max(peak, active);
+		const call = { kind, index: kind === "commit" ? data.commit.index : data.selectedHunk.index, signal,
+			done: text => { if (call.finished) return; call.finished = true; active--; resolve(text ?? `${kind} ${call.index}`); },
+			fail: message => { call.finished = true; active--; reject(new Error(message)); } };
+		signal.addEventListener("abort", () => { if (!call.finished) { call.finished = true; active--; } reject(signal.reason); }, { once: true });
+		calls.push(call);
+	});
+	return { calls, generate, peak: () => peak, active: () => active };
+}
+const settle = async () => { for (let i = 0; i < 20; i++) await drain(); };
+const bigRange = () => {
+	const r = range();
+	r.commits.push({ oid: "d".repeat(40), parent: "c".repeat(40), subject: "Third", message: "Third", hunks: [patch("a"), patch("b"), patch("c")] });
+	return r;
+};
+function prefetchFixture(r = bigRange()) {
+	const model = manual();
+	const engine = new ReviewGeneration(r, async (kind, text, signal) => model.generate(kind, JSON.parse(text), signal),
+		async (ci, path) => ({ path, oid: r.commits[ci - 1].oid, side: "commit", ranges: [], truncated: false }));
+	return { engine, ...model };
+}
+
+test("prefetch starts with the focused commit and its nearest hints, then the other commits, never more than two calls at once", async () => {
+	const { engine, calls, peak } = prefetchFixture();
+	// Stops: commit 1 → 1,2; commit 2 → 3; commit 3 → 4,5,6. The user is on stop 5 (commit 3).
+	engine.startPrefetch(5);
+	await settle();
+	const names = () => calls.map(c => `${c.kind}${c.index}`);
+	assert.deepEqual(names(), ["commit3", "commit1"], "the focused commit's explanation first");
+	calls[0].done(); await settle();
+	assert.deepEqual(names().slice(2), ["hunk5"], "then the hint where the user is");
+	calls[1].done(); await settle();
+	assert.ok(["hunk4", "hunk6"].includes(names()[3]), "then the next nearest hint of that commit, before other explanations");
+	calls[2].done(); calls[3].done(); await settle();
+	assert.ok(names().slice(4).includes("commit2"), "then the remaining explanations");
+	while (calls.some(c => !c.finished)) {
+		const open = calls.filter(c => !c.finished);
+		for (const c of open) c.done();
+		await settle();
+	}
+	assert.equal(calls.filter(c => c.kind === "hunk").length, 6, "every commit hunk gets a hint");
+	assert.equal(calls.filter(c => c.kind === "commit").length, 3);
+	assert.equal(peak(), 2);
+	assert.equal(engine.hintCached(1), "hunk 1");
+});
+
+test("the position the user waits for jumps the queue, and navigation does not cancel prefetched work", async () => {
+	const { engine, calls, peak } = prefetchFixture();
+	engine.startPrefetch(1);
+	await settle();
+	assert.equal(calls.length, 2, "two background commit explanations are running");
+	// The user opens hunk 6 (commit 3) while both slots are busy: commit 3 waits first in line.
+	engine.select(3);
+	const waiting = engine.hint(6, new AbortController().signal);
+	await settle();
+	assert.equal(calls.length, 2);
+	assert.ok(calls.every(c => !c.signal.aborted), "select does not cancel prefetched explanations");
+	calls[0].done(); await settle();
+	assert.equal(`${calls[2].kind}${calls[2].index}`, "commit3", "the waited-for commit takes the free slot");
+	calls[2].done(); await settle();
+	// Commit 2 is still running; the free slot goes to the waited-for hint before any background hint.
+	assert.equal(`${calls[3].kind}${calls[3].index}`, "hunk6");
+	calls[3].done("Hint 6."); assert.equal(await waiting, "Hint 6.");
+	assert.ok(peak() <= 2);
+	// A hint already being prefetched is shared, not requested twice.
+	calls[1].done(); await settle();
+	const prefetched = calls.find(c => c.kind === "hunk" && c.index !== 6);
+	const shared = engine.hint(prefetched.index, new AbortController().signal);
+	await settle();
+	assert.equal(calls.filter(c => c.kind === "hunk" && c.index === prefetched.index).length, 1);
+	prefetched.done("Shared."); assert.equal(await shared, "Shared.");
+	engine.abort();
+});
+
+test("a failed background item is not retried by the queue, but visiting it retries", async () => {
+	const r = range(); // commit 1 → stops 1,2; commit 2 → stop 3
+	const { engine, calls } = prefetchFixture(r);
+	engine.startPrefetch(1);
+	await settle();
+	calls[0].done(); calls[1].done(); await settle();
+	const hint = n => calls.filter(c => c.kind === "hunk" && c.index === n);
+	hint(1)[0].fail("proxy error"); await settle();
+	for (const c of calls.filter(c => c.kind === "hunk" && c.index !== 1)) c.done();
+	await settle();
+	for (const c of calls.filter(c => c.kind === "hunk" && c.index !== 1 && !c.signal.aborted)) c.done?.();
+	await settle();
+	assert.equal(hint(1).length, 1, "no background retry");
+	const visit = engine.hint(1, new AbortController().signal);
+	await settle();
+	assert.equal(hint(1).length, 2, "a visit retries");
+	hint(1)[1].done("Second try."); assert.equal(await visit, "Second try.");
+});
+
+test("ending the review stops the queue and cancels running prefetch calls", async () => {
+	const { engine, calls } = prefetchFixture();
+	engine.startPrefetch(1);
+	await settle();
+	engine.abort();
+	await settle();
+	assert.ok(calls.every(c => c.signal.aborted));
+	assert.equal(engine.prefetchActive, false);
+	assert.equal(calls.length, 2, "nothing new starts");
+});
+
+test("skimming past uncached hunks demotes them, so the hunk the user is on gets the next slot", async () => {
+	const { engine, calls, active } = prefetchFixture();
+	// Stops: commit 1 → 1,2; commit 2 → 3; commit 3 → 4,5,6. Commits 1 and 2 are explained first.
+	engine.startPrefetch(1);
+	await settle();
+	calls[0].done(); calls[1].done(); await settle();
+	// Both slots are now busy with background work (commit 3 and one hint).
+	assert.equal(active(), 2);
+	const before = calls.length;
+	// The user skims hunks 1 and 2, then stays on hunk 3; all three ask for a hint.
+	engine.focus(1, 1); const a = engine.hint(1, new AbortController().signal).catch(() => {});
+	engine.focus(1, 2); const b = engine.hint(2, new AbortController().signal).catch(() => {});
+	engine.focus(2, 3); const current = engine.hint(3, new AbortController().signal);
+	await settle();
+	// Free one slot: the hunk the user is on (3) takes it, not 1 or 2.
+	calls.find(c => !c.finished && !c.signal.aborted).done(); await settle();
+	const started = calls.slice(before).map(c => `${c.kind}${c.index}`);
+	assert.equal(started[0], "hunk3", JSON.stringify(started));
+	calls.find(c => c.kind === "hunk" && c.index === 3).done("Current.");
+	assert.equal(await current, "Current.");
+	engine.abort(); await Promise.all([a, b]);
+});
+
+test("a prefetch window limits hints to the nearest commit hunks and moves with the focus", async () => {
+	const { engine, calls } = prefetchFixture();
+	engine.startPrefetch(1, 2);
+	const finish = async () => { for (let i = 0; i < 10; i++) { for (const c of calls.filter(c => !c.finished)) c.done(); await settle(); } };
+	await finish();
+	const hints = () => calls.filter(c => c.kind === "hunk").map(c => c.index).sort();
+	assert.equal(calls.filter(c => c.kind === "commit").length, 3, "every explanation");
+	assert.deepEqual(hints(), [1, 2], "only the two nearest hints");
+	engine.focus(3, 6);
+	await finish();
+	assert.deepEqual(hints(), [1, 2, 5, 6]);
+	engine.abort();
+});

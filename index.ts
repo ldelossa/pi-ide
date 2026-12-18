@@ -9,7 +9,7 @@ import { IdeClient, isPidAlive, isPortListening, listLockfiles, type Lockfile, m
 import { registerReviewTools, Reviews } from "./reviews.ts";
 import { navigationSettings, registerEditorBufferTool, registerNavigationTools, Walkthrough } from "./editor-tools.ts";
 import { CodeReview } from "./code-review.ts";
-import { enableCards, flushCard } from "./walkthrough-panel.ts";
+import { enableCards, flushCard, toggleLatestCard } from "./walkthrough-panel.ts";
 import { registerLspTools } from "./lsp-tools.ts";
 import { createToolExposure, editorCapabilities, presentationGuidance } from "./tool-exposure.ts";
 
@@ -263,6 +263,9 @@ async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext): Pro
 			if (client === next) walkthrough?.onNotification(params, ctx);
 		} else if (method === "walkthrough_explain") {
 			if (client === next) walkthrough?.explain(params, ctx);
+		} else if (method === "code_review_explanation") {
+			// The editor's explanation key: expand or collapse the latest card.
+			if (client === next && !toggleLatestCard(ctx.ui)) ctx.ui.notify("No longer explanation to show yet.", "info");
 		} else {
 			onNotification(method, params);
 		}

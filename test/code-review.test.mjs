@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -72,13 +72,20 @@ test("editor guards switches, reuses real buffers and restores branch on end", o
 	await assert.rejects(call("end", 3), /Unsaved/);
 	assert.equal(await git("rev-parse", "HEAD"), first);
 	await runLua('vim.api.nvim_buf_call(initial, function() vim.cmd("edit!") end)');
+	// Untracked files no longer block a switch (Git refuses to overwrite them);
+	// modified tracked files still do.
 	await writeFile(join(workspace, "untracked"), "keep me");
+	await writeFile(join(workspace, "transport.js"), "changed on disk\n");
 	await assert.rejects(call("next", 3), /not clean/);
-	await rm(join(workspace, "untracked"));
+	await git("checkout", "--", "transport.js");
 	await call("next", 3);
 	assert.equal(await git("rev-parse", "HEAD"), second);
+	assert.equal(await readFile(join(workspace, "untracked"), "utf8"), "keep me", "untracked files survive the switch");
+	await rm(join(workspace, "untracked"));
+	// Choosing a commit from a hunk opens that commit's overview.
 	await runLua('vim.cmd("PiReview commit 1")');
-	assert.equal((await call("status")).index, 2);
+	const chosen = await call("status");
+	assert.equal(chosen.overview, true); assert.equal(chosen.commit, 1);
 	await call("jump", 5, { index: 6 });
 	assert.match(await remote(`vim.api.nvim_buf_get_lines(${source},0,1,false)[1]`), /Deleted/);
 	assert.equal(await git("rev-parse", "HEAD"), head);
@@ -399,12 +406,12 @@ test("reopening the current hunk keeps its hint, and Pi resends a cached hint th
 	await env.runLua('vim.cmd("PiReview jump 1")');
 	assert.equal(await shown(), "true");
 	const before = await state();
-	// Enter on the current hunk, :PiReview jump to it, and choosing its commit all keep the hint.
+	// Enter on the current hunk and :PiReview jump to it keep the hint.
 	await env.runLua(`local tree;for _,w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do local i=require('pi-ide.owned_buffers').info(vim.api.nvim_win_get_buf(w));if i and i.role=='tree' then tree=w end end
 		vim.api.nvim_set_current_win(tree)
 		for i,l in ipairs(vim.api.nvim_buf_get_lines(0,0,-1,false)) do if l:find('●',1,true) then vim.api.nvim_win_set_cursor(tree,{i,0}) end end
 		vim.api.nvim_feedkeys(vim.keycode('<CR>'),'mx',false)`);
-	await env.runLua('vim.cmd("PiReview jump 1"); vim.cmd("PiReview commit 1")');
+	await env.runLua('vim.cmd("PiReview jump 1")');
 	assert.equal(await shown(), "true");
 	assert.deepEqual(await state(), before, "no redraw and no new position");
 	// A hint the editor lost (here: dropped by hand) is resent on the next same-hunk update.
@@ -474,4 +481,162 @@ test("an overview's progress ticker stops once its commit explanation arrives", 
 	assert.deepEqual(env.statuses().slice(settled).filter(s => /preparing/.test(s ?? "")), [], "no ticker brings 'preparing' back");
 	assert.doesNotMatch(env.statuses().at(-1), /preparing/);
 	await env.runLua('vim.cmd("PiReview end")');
+});
+
+test("with reviewPrefetch, every commit explanation and commit hunk hint is generated in the background and visits use the cache", options, async t => {
+	const env = await setup(t, plugin, { "pi-ide": { reviewPrefetch: true } });
+	await reviewHistory(env.workspace);
+	const range = await reviewRange(env.workspace, "main", "topic");
+	const commitStops = range.commits.reduce((n, c) => n + c.hunks.length, 0);
+	const total = range.commits.length + commitStops;
+	const start = env.command("/ide-review main topic");
+	const approve = await env.takeDialog("confirm");
+	assert.match(approve.message ?? JSON.stringify(approve), /in the background/);
+	for (let i = 1; i <= total; i++) env.background.push({ text: `Prefetched answer ${i}.` });
+	approve(true); await start; await env.notification("Review open");
+	const deadline = Date.now() + 15000;
+	while (env.requests.length < total && Date.now() < deadline) await new Promise(done => setTimeout(done, 100));
+	assert.equal(env.requests.length, total, "one call per commit explanation and commit hunk hint");
+	const kinds = env.requests.map(r => JSON.parse(r.messages.findLast(m => m.role === "user").content).kind);
+	assert.equal(kinds[0], "commit", "the focused commit's explanation starts first");
+	assert.equal(kinds.filter(k => k === "commit").length, range.commits.length);
+	assert.equal(kinds.filter(k => k === "hunk").length, commitStops);
+	assert.ok(!kinds.includes("branch"), "All changes is not prefetched");
+	// Prefetched items never place cards or move the position status.
+	assert.ok(env.statuses().every(s => s === undefined || /^Commit 1\//.test(s)), JSON.stringify(env.statuses()));
+	// A visit is served from the cache, without another model call.
+	await env.runLua('vim.cmd("PiReview jump 4")');
+	assert.equal(await env.remote(`vim.wait(3000,function() return require('pi-ide.review_note').is_open() end)`), "true");
+	assert.equal(env.requests.length, total);
+	await env.runLua('vim.cmd("PiReview end")');
+});
+
+test("the editor header shows progress after a short wait, clears it on arrival, and keeps a failure until the next move", options, async t => {
+	const env = await setup(t, plugin);
+	await reviewHistory(env.workspace);
+	const range = await reviewRange(env.workspace, "main", "topic");
+	const prose = reviewDemoAnswer({ kind: "commit", commit: range.commits[0] });
+	const start = env.command("/ide-review main topic");
+	const approve = await env.takeDialog("confirm");
+	let release;
+	const slow = new Promise(done => { release = done; });
+	env.background.push({ text: prose, before: () => slow }, { text: "A quick hint." }, { error: "Bedrock proxy unavailable" });
+	approve(true); await start; await env.notification("Review open");
+	await env.runLua("vim.o.lines=50;vim.o.columns=180");
+	const header = () => env.remote(`(function() local cr=require('pi-ide.code_review');local w=cr.source_window(vim.api.nvim_get_current_win());return vim.wo[w].winbar end)()`);
+	const waitHeader = async (pattern, ms = 6000) => {
+		const end = Date.now() + ms;
+		for (;;) { const h = await header(); if (pattern.test(h)) return h; if (Date.now() > end) assert.fail(`header ${h} !~ ${pattern}`); await new Promise(d => setTimeout(d, 100)); }
+	};
+	await env.runLua('vim.cmd("PiReview jump 1")');
+	assert.doesNotMatch(await header(), /preparing/, "nothing before 1.5 s");
+	await waitHeader(/preparing commit explanation · [2-9]s/);
+	const cursor = await env.remote("vim.json.encode(vim.api.nvim_win_get_cursor(require('pi-ide.code_review').source_window(vim.api.nvim_get_current_win())))");
+	release();
+	await waitHeader(/^(?!.*preparing).*$/);
+	assert.equal(await env.remote("require('pi-ide.review_note').is_open()"), "true");
+	assert.equal(await env.remote("vim.json.encode(vim.api.nvim_win_get_cursor(require('pi-ide.code_review').source_window(vim.api.nvim_get_current_win())))"), cursor, "no cursor or row change");
+	// The next hunk's hint fails: the failure stays in the header until a move.
+	await env.runLua('vim.cmd("PiReview next")');
+	await waitHeader(/hint failed · move or \/ide-review explain/);
+	await env.runLua('vim.cmd("PiReview back")');
+	assert.doesNotMatch(await header(), /failed/, "a move clears it");
+	await env.runLua('vim.cmd("PiReview end")');
+});
+
+test("the editor rejects progress for a position that is not open", options, async t => {
+	const env = await setup(t, plugin, undefined, { editorOnly: true });
+	await reviewHistory(env.workspace);
+	const range = await reviewRange(env.workspace, "main", "topic");
+	const ide = await connectIde(t, env.lockDir);
+	const call = async (action, revision, args = {}) => decode("codeReview", await ide.callTool("codeReview", { id: "progress", action, revision, ...args }, 5000));
+	await call("start", undefined, { range });
+	const pos = await call("jump", 0, { index: 2 });
+	await assert.rejects(call("progress", pos.revision, { index: 1, commit: 1, overview: false, progress: "preparing hint · 2s" }), /Stale/);
+	await assert.rejects(call("progress", pos.revision, { commit: 1, overview: true, progress: "preparing commit explanation · 2s" }), /Stale/);
+	assert.equal((await call("progress", pos.revision, { index: 2, commit: 1, overview: false, progress: "preparing hint · 2s" })).shown, true);
+	assert.match(await env.remote("vim.wo[require('pi-ide.code_review').source_window(vim.api.nvim_get_current_win())].winbar"), /preparing hint · 2s/);
+	await call("end", pos.revision);
+});
+
+test("marking a hunk while its hint is pending keeps the progress count running", options, async t => {
+	const env = await setup(t, plugin);
+	await reviewHistory(env.workspace);
+	const range = await reviewRange(env.workspace, "main", "topic");
+	const prose = reviewDemoAnswer({ kind: "commit", commit: range.commits[0] });
+	const start = env.command("/ide-review main topic");
+	const approve = await env.takeDialog("confirm");
+	let release;
+	const slow = new Promise(done => { release = done; });
+	env.background.push({ text: prose, before: () => slow }, { text: "Hint." });
+	approve(true); await start; await env.notification("Review open");
+	await env.runLua('vim.cmd("PiReview jump 1")');
+	await env.status(/· preparing commit explanation · [1-9]s$/);
+	await env.runLua('vim.cmd("PiReview mark")');
+	const marked = env.statuses().length;
+	await new Promise(done => setTimeout(done, 2300));
+	const later = env.statuses().slice(marked).filter(s => /preparing commit explanation · \d+s$/.test(s ?? ""));
+	assert.ok(later.length >= 2, `still counting after the mark: ${JSON.stringify(env.statuses().slice(marked))}`);
+	release();
+	await env.status(/^Hunk 1\/\d+ · [^·]+$/);
+	await env.runLua('vim.cmd("PiReview end")');
+});
+
+test("prefetch keeps working across layout changes and an explicit hint regeneration", options, async t => {
+	const env = await setup(t, plugin, { "pi-ide": { reviewPrefetch: true } });
+	await reviewHistory(env.workspace);
+	const range = await reviewRange(env.workspace, "main", "topic");
+	const total = range.commits.length + range.commits.reduce((n, c) => n + c.hunks.length, 0);
+	const start = env.command("/ide-review main topic");
+	const approve = await env.takeDialog("confirm");
+	for (let i = 1; i <= total + 1; i++) env.background.push({ text: `Answer ${i}.` });
+	approve(true); await start; await env.notification("Review open");
+	// Change layouts and move while background work runs.
+	await env.runLua('vim.cmd("PiReview jump 4"); vim.cmd("PiReview layout stacked"); vim.cmd("PiReview layout split"); vim.cmd("PiReview next")');
+	const deadline = Date.now() + 15000;
+	while (env.requests.length < total && Date.now() < deadline) await new Promise(done => setTimeout(done, 100));
+	assert.equal(env.requests.length, total);
+	const noteText = () => env.remote(`(function() for _,w in ipairs(vim.api.nvim_list_wins()) do if require('pi-ide.review_note').is_window(w) then
+		return table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w),0,-1,false),' ') end end;return '' end)()`);
+	assert.equal(await env.remote("vim.wait(3000,function() return require('pi-ide.review_note').is_open() end)"), "true");
+	const before = await noteText();
+	assert.match(before, /Answer \d+\./);
+	// /ide-review explain on a hunk regenerates only that hint: exactly one more call.
+	await env.command("/ide-review explain");
+	const end = Date.now() + 8000;
+	while (env.requests.length < total + 1 && Date.now() < end) await new Promise(done => setTimeout(done, 100));
+	assert.equal(env.requests.length, total + 1);
+	assert.equal(JSON.parse(env.requests.at(-1).messages.findLast(m => m.role === "user").content).kind, "hunk");
+	assert.equal(await env.remote(`vim.wait(3000,function() return (${JSON.stringify("Answer " + (total + 1) + ".")}):len()>0 and (function() for _,w in ipairs(vim.api.nvim_list_wins()) do if require('pi-ide.review_note').is_window(w) then return table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(w),0,-1,false),' '):find('Answer ${total + 1}.',1,true)~=nil end end end)() end)`), "true");
+	await env.runLua('vim.cmd("PiReview end")');
+});
+
+test("moves within the checked-out commit run no worktree scan; switches check tracked files only, and Git still protects untracked ones", options, async t => {
+	const env = await setup(t, plugin, undefined, { editorOnly: true });
+	const { git } = await reviewHistory(env.workspace);
+	const range = await reviewRange(env.workspace, "main", "topic");
+	const ide = await connectIde(t, env.lockDir);
+	const call = async (action, revision, args = {}) => decode("codeReview", await ide.callTool("codeReview", { id: "scan", action, revision, ...args }, 5000));
+	await call("start", undefined, { range });
+	await env.runLua(`calls={};local sys=vim.system;vim.system=function(args,...) if args[1]=='git' then calls[#calls+1]=table.concat(args,' ') end;return sys(args,...) end`);
+	let pos = await call("jump", 0, { index: 1 });
+	await env.runLua("calls={}");
+	pos = await call("jump", pos.revision, { index: 2 });
+	const same = JSON.parse(await env.remote("vim.json.encode(calls)"));
+	assert.ok(!same.some(c => / status /.test(c)), `no status within a commit: ${same.join("; ")}`);
+	await env.runLua("calls={}");
+	pos = await call("next", pos.revision);
+	const across = JSON.parse(await env.remote("vim.json.encode(calls)"));
+	assert.ok(across.some(c => / status .*--untracked-files=no/.test(c)), across.join("; "));
+	assert.ok(!across.some(c => /--untracked-files=normal/.test(c)));
+	// An untracked file that the target commit would overwrite is refused by Git; nothing is lost.
+	pos = await call("jump", pos.revision, { index: 6 });
+	assert.match(await env.remote(`vim.api.nvim_buf_get_lines(require('pi-ide.code_review').source_window(vim.api.nvim_get_current_win()) and vim.api.nvim_win_get_buf(require('pi-ide.code_review').source_window(vim.api.nvim_get_current_win())) or 0,0,1,false)[1]`), /Deleted/);
+	const deleted = range.commits[2].hunks.find(h => h.status === "D").path;
+	await writeFile(join(env.workspace, deleted), "my untracked notes\n");
+	await assert.rejects(call("back", pos.revision), /untracked|overwritten|would be/i);
+	assert.equal(await readFile(join(env.workspace, deleted), "utf8"), "my untracked notes\n");
+	assert.equal(await git("rev-parse", "HEAD"), range.commits[2].oid, "no switch happened");
+	await rm(join(env.workspace, deleted));
+	await call("end", (await call("status")).revision);
 });

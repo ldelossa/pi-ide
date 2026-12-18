@@ -167,6 +167,10 @@
         } }
       ]
     },
+    "code_review_explanation": {
+      "type": "object", "required": ["id"], "additionalProperties": false,
+      "properties": { "id": { "type": "string" } }
+    },
     "walkthrough_explain": {
       "type": "object", "required": ["id", "index"], "additionalProperties": false,
       "properties": { "id": { "type": "string" }, "index": { "type": "integer", "minimum": 1, "maximum": 100 }, "revision": { "type": "integer", "minimum": 1 } }

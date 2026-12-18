@@ -28,9 +28,19 @@ let serial = 0;
 let cards: { pi: ExtensionAPI } | undefined;
 let latest: (CardData & { key: string }) | undefined;
 let pending: { key: string; timer: ReturnType<typeof setTimeout>; run: () => void } | undefined;
+// Serial of the latest card whose expansion the editor flipped, and the last
+// footer status (rewritten to make Pi redraw the chat).
+let flipped: string | undefined;
+let lastStatus: string | undefined;
 
+// The collapsed card's preview: the first block with actual text. Markdown
+// headings and rules are skipped, since prose often opens with "## Purpose".
 function firstParagraph(text: string) {
-	const paragraph = text.trim().split(/\n\s*\n/)[0] ?? "";
+	let paragraph = "";
+	for (const block of text.trim().split(/\n\s*\n/)) {
+		paragraph = block.split("\n").filter(line => !/^\s{0,3}(#{1,6}(\s|$)|([-*_]\s*){3,}$)/.test(line)).join("\n").trim();
+		if (paragraph) break;
+	}
 	return paragraph.length > 400 ? paragraph.slice(0, 400).replace(/\s+\S*$/, "") + "…" : paragraph;
 }
 
@@ -49,13 +59,27 @@ class CardView implements Component {
 		box.addChild(new Text(theme.bold(theme.fg(current ? "accent" : "muted", data.title.replace(/[\x00-\x1f\x7f-\x9f]/g, " "))), 0, 0));
 		const summary = data.summary ?? (data.prose ? firstParagraph(data.prose) : "");
 		if (summary) box.addChild(markdown(summary));
-		if (data.prose && current && this.expanded) {
+		// Neovim's explanation key flips the latest card without Pi's global Ctrl+O.
+		const open = this.expanded !== (current && flipped === data.serial);
+		if (data.prose && current && open) {
 			// Text("") renders no rows; a Spacer keeps the note and explanation apart.
 			box.addChild(new Spacer(1));
 			box.addChild(markdown(data.prose));
 		} else if (data.prose && current) box.addChild(new Text(theme.fg("muted", "Ctrl+O for more"), 0, 0));
 		return box.render(width);
 	}
+}
+
+// Expand or collapse the latest card, like Ctrl+O but only for that card.
+// Returns false when there is no card with a longer explanation yet.
+export function toggleLatestCard(ui: ExtensionUIContext): boolean {
+	if (!latest?.prose || !latest.serial) return false;
+	flipped = flipped === latest.serial ? undefined : latest.serial;
+	// Entries draw at render time; a status change makes Pi render again.
+	const status = lastStatus ?? latest.title;
+	ui.setStatus("pi-ide.position", status + " ");
+	ui.setStatus("pi-ide.position", status);
+	return true;
 }
 
 export function enableCards(pi: ExtensionAPI) {
@@ -85,6 +109,7 @@ function place(ui: ExtensionUIContext, key: string, data: CardData) {
 		const card = { ...data, serial: `${process_run}-${++serial}` };
 		latest = { key, ...card };
 		cards?.pi.appendEntry(CARD, card);
+		lastStatus = data.title;
 		ui.setStatus("pi-ide.position", data.title);
 	};
 	const timer = setTimeout(run, DWELL_MS);
@@ -98,6 +123,7 @@ function cardPosition(ui: ExtensionUIContext, stop?: Position, answer?: string, 
 		clearTimeout(pending?.timer);
 		pending = undefined;
 		latest = undefined;
+		lastStatus = undefined;
 		ui.setStatus("pi-ide.position", undefined);
 		return;
 	}
@@ -106,7 +132,8 @@ function cardPosition(ui: ExtensionUIContext, stop?: Position, answer?: string, 
 	const ready = summary !== undefined ? answer !== undefined || !preparing : answer !== undefined;
 	// A string says what is happening (or what failed) instead of "preparing".
 	const detail = typeof preparing === "string" ? preparing : preparing ? "preparing" : "no explanation";
-	ui.setStatus("pi-ide.position", ready ? title : `${title} · ${detail}`);
+	lastStatus = ready ? title : `${title} · ${detail}`;
+	ui.setStatus("pi-ide.position", lastStatus);
 	if (!ready) {
 		if (pending && pending.key !== title) { clearTimeout(pending.timer); pending = undefined; }
 		return;

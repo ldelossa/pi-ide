@@ -55,6 +55,19 @@ test("menu mouse clicks and drags select whole rows without entering visual mode
 	assert.match(await remote("vim.o.guicursor"), /PiIdeMenuCursor/);
 });
 
+test("clicking another window from a selector focuses it at the clicked position", options, async t => {
+	const { runLua, remote } = await selector(t);
+	assert.equal(await remote("vim.api.nvim_get_current_win()==picker"), "true");
+	await runLua(`vim.o.mouse='a'; vim.cmd('redraw')
+		local p=vim.fn.screenpos(source,2,5)
+		vim.api.nvim_input_mouse('left','press','',0,p.row-1,p.col-1)
+		vim.api.nvim_input_mouse('left','release','',0,p.row-1,p.col-1)`);
+	await remote("vim.wait(100)");
+	assert.equal(await remote("vim.api.nvim_get_current_win()==source"), "true", "the click reaches the source window");
+	assert.equal(await remote("vim.json.encode(vim.api.nvim_win_get_cursor(source))"), "[2,4]");
+	assert.equal(await remote("vim.api.nvim_get_mode().mode"), "n");
+});
+
 test("menu cursor hiding is focus-scoped and restores exact user options", options, async t => {
 	const { runLua, remote } = await selector(t);
 	assert.match(await remote("vim.o.guicursor"), /PiIdeMenuCursor/);

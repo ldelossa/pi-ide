@@ -49,10 +49,12 @@ function quotaExceeded(error: unknown): boolean {
 	return /\b(?:usage limit (?:has been )?reached|usage_limit_reached|insufficient_quota|exceeded your current quota)\b/i.test(String(error));
 }
 
-export function navigationSettings(cwd: string): { auto: boolean; editorNotes: boolean; prefetch: boolean } {
+export function navigationSettings(cwd: string): { auto: boolean; editorNotes: boolean; prefetch: boolean; reviewPrefetch: boolean } {
 	const raw = (SettingsManager.create(cwd).getGlobalSettings() as Record<string, unknown>)["pi-ide"];
 	const value = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
-	return { auto: value.revealFile === "auto", editorNotes: value.walkthroughNotes === "editor", prefetch: value.walkthroughPrefetch === 2 };
+	// Code reviews prefetch by default; "reviewPrefetch": false generates on visit only.
+	return { auto: value.revealFile === "auto", editorNotes: value.walkthroughNotes === "editor", prefetch: value.walkthroughPrefetch === 2,
+		reviewPrefetch: value.reviewPrefetch !== false };
 }
 
 function location(value: Location, cwd: string): Location {

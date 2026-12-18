@@ -196,7 +196,8 @@ Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`
   "pi-ide": {
     "revealFile": "ask",
     "walkthroughNotes": "chat",
-    "walkthroughPrefetch": 0
+    "walkthroughPrefetch": 0,
+    "reviewPrefetch": true
   }
 }
 ```
@@ -220,6 +221,12 @@ Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`
   The default `0` generates explanations only on demand.
   Prefetch always asks for confirmation, even with automatic reveals.
   It spends model quota on unvisited stops and can restart cancelled requests.
+- `reviewPrefetch`: on by default. After you confirm a code review, Pi generates every commit explanation and every commit hunk's hint in the background, at most two model calls at once: first the commit you are on and the hints for its two hunks nearest you, then the other commits' explanations, then the remaining hints nearest first.
+  What you are waiting for always goes first, moving never cancels background work, and a failed item is retried only when you visit it.
+  Ranges needing more than 60 calls prefetch every commit explanation but only the hints of the 20 commit hunks nearest to you, a window that moves as you do; the confirmation says which applies.
+  All changes is still explained only when opened.
+  Background work never adds cards or chat messages; you see it only in the token and cost counters.
+  Set `false` to generate only what you visit.
   Starting with stop 1, background requests use the selected model, the tour title, nearby notes and, if approved and the read tool is enabled, up to 25 lines of saved source from the listed workspace file.
   They do not run tools or receive your conversation or unsaved changes.
   A settled jump takes priority over the normal order.
@@ -259,19 +266,23 @@ Pi pins the commits and compares each one with its own parent, without fetching 
 After one confirmation, the overview opens in a new tab without switching HEAD.
 Selecting a hunk at a different revision switches to that commit in detached HEAD mode.
 Use this as a read-only session: do not edit, run builds or change branches during review.
-Dirty files, untracked files, modified ordinary buffers, pending edit reviews or an unexpected HEAD can block a transition.
+Modified tracked files, modified ordinary buffers, pending edit reviews or an unexpected HEAD can block a transition.
+The review starts only from a fully clean checkout, untracked files included.
+After that, untracked files do not block switching commits: Git refuses to overwrite them (and ignored files), so a switch that would touch one fails without changing anything.
+Moving between hunks of the checked-out commit skips the worktree scan entirely, so large repositories stay responsive.
 The prototype never force-switches, stashes or discards changes.
 
 | In the review tree | Action |
 | --- | --- |
-| `j` / `k`, then `Enter` | Browse rows, then open a commit, file or hunk. In overview, commit rows preview only. In the diff, selecting a commit resumes its last hunk. |
+| `j` / `k`, then `Enter` | Browse rows, then open a commit's overview, a file or a hunk. Enter on a commit row always opens that commit's overview, also from a hunk; overviews do not switch the checkout. |
 | `]h` / `[h` | Next / previous hunk, including across commits |
 | `]u` / `[u` | Next / previous unreviewed hunk in the current scope |
 | `m` | Toggle reviewed for the active hunk. Visits alone do not mark it. |
 | `L` / `1`–`3` | Cycle layouts / select inline, stacked or split |
 | `N` | Toggle the navigator independently of the explanation |
 | `E` | Hide or reopen the cached explanation peek |
-| `Ctrl-u` / `Ctrl-d` | Scroll the explanation from the navigator |
+| `Ctrl-u` / `Ctrl-d` | Scroll the hint from the navigator (`Alt-u` / `Alt-d` in the source; `Alt-e` toggles it there) |
+| `Ctrl-o` | Expand or collapse the latest explanation card in Pi, like Pi's Ctrl+O (`Alt-o` in the source) |
 | `O` | Show the overview or return to the selected hunk |
 | `?` | Show the keys for this pane |
 | `Ctrl-w l` / `Ctrl-w h` | Explore the real source buffer / return to the tree |
@@ -320,7 +331,8 @@ Removed lines are virtual, and deleted files use a read-only parent patch.
 Commit, file and hunk rows show Git insertion/deletion totals against that commit's immediate parent.
 Icons and numeric columns stay fixed while labels truncate to fit, including Unicode paths.
 
-After a short pause on a commit overview or hunk, Pi generates larger prose about the complete commit: its goal or algorithm, how the files and hunks fit together, and supported concerns.
+With `reviewPrefetch` (the default), explanations and hints are usually ready before you arrive.
+Otherwise, after a short pause on a commit overview or hunk, Pi generates larger prose about the complete commit: its goal or algorithm, how the files and hunks fit together, and supported concerns.
 That explanation is cached once per commit; it is the expanded body of each hunk's card and is readable with `/ide-answer` as you move between its hunks.
 Each opened hunk receives a separately generated, terse hint explaining how its changed lines contribute to the surrounding algorithm or goal.
 Hints use the commit explanation, pinned file context and selected patch, rather than repeating the commit summary or extracting its first paragraph.
