@@ -81,6 +81,8 @@ If you discard those buffer changes and the file on disk is unchanged, you can a
 If you save changes to the original and then accept the review, Pi leaves the saved file alone and retains the accepted draft in the current session.
 Ask Pi to retry against the current file; it can recover the accepted text with `read_ide_draft` and stage a new diff for approval.
 
+An approval blocks stale writes from the model response already in flight. Once the save succeeds, a fresh model request in the same user turn may propose another change against the saved file. It opens a new review; acceptance never authorizes an automatic overwrite. Discards and failed saves still require a user follow-up.
+
 After discarding, an optional prompt invites feedback without starting a new model turn.
 Accepting, discarding, or disconnecting ends the review; late revisions cannot reopen it.
 
