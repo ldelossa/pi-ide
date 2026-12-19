@@ -241,7 +241,7 @@ While a peek has focus, the ambient file and unsaved-change flag refer to its so
 Long lines can be read in chunks using the returned `continuation` token.
 Ordinary `read` and shell commands still see the saved file; nothing is auto-saved.
 
-## Local commit review (prototype)
+## Local commit review
 
 With both development extensions loaded, start Pi and Neovim in the same clean Git checkout.
 Try this in a disposable clone of a trusted project first.
@@ -272,7 +272,7 @@ Modified tracked files, modified ordinary buffers, pending edit reviews or an un
 The review starts only from a fully clean checkout, untracked files included.
 After that, untracked files do not block switching commits: Git refuses to overwrite them (and ignored files), so a switch that would touch one fails without changing anything.
 Moving between hunks of the checked-out commit skips the worktree scan entirely, so large repositories stay responsive.
-The prototype never force-switches, stashes or discards changes.
+The review never force-switches, stashes or discards changes.
 
 | In the review tree | Action |
 | --- | --- |

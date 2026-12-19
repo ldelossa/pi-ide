@@ -421,7 +421,7 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	// PoC: review and walkthrough explanations become collapsible chat cards.
+	// Review and walkthrough explanations are collapsible chat cards.
 	enableCards(pi);
 
 	pi.on("input", () => {
