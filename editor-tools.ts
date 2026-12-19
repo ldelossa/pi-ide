@@ -53,7 +53,9 @@ export function navigationSettings(cwd: string): { auto: boolean; editorNotes: b
 	const raw = (SettingsManager.create(cwd).getGlobalSettings() as Record<string, unknown>)["pi-ide"];
 	const value = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
 	// Code reviews prefetch by default; "reviewPrefetch": false generates on visit only.
-	return { auto: value.revealFile === "auto", editorNotes: value.walkthroughNotes === "editor", prefetch: value.walkthroughPrefetch === 2,
+	// Walkthrough prefetch is on by default (two at a time); 0 or false turns it off.
+	return { auto: value.revealFile === "auto", editorNotes: value.walkthroughNotes === "editor",
+		prefetch: value.walkthroughPrefetch !== 0 && value.walkthroughPrefetch !== false,
 		reviewPrefetch: value.reviewPrefetch !== false };
 }
 
@@ -122,6 +124,11 @@ export class Walkthrough {
 	private revision = 0;
 	private starting?: string;
 	private frame?: { client: IdeClient | null; id?: string; revision: number };
+	// The editor connection of the last transition, for display-only progress.
+	private client?: IdeClient;
+	// Per-stop prefetch failures (message), cleared when the stop is retried.
+	private readonly failures = new Map<number, string>();
+	private ticker?: { id: string; index: number; started: number; timer: ReturnType<typeof setInterval>; sent: boolean };
 
 	constructor(pi: ExtensionAPI, changed = (): void => {}) {
 		this.pi = pi;
@@ -142,6 +149,7 @@ export class Walkthrough {
 	}
 
 	async transition(client: IdeClient, ctx: ExtensionContext, args: Record<string, unknown>, command = false): Promise<string> {
+		this.client = client;
 		const starting = typeof args.id === "string";
 		const tool = starting ? "startWalkthrough" : "navigateWalkthrough";
 		const sync = client.supportsInput("startWalkthrough", "expectedRevision") && client.supportsInput("navigateWalkthrough", "expectedRevision");
@@ -199,7 +207,8 @@ export class Walkthrough {
 		if (command && result === "WALKTHROUGH_MOVED" && ["next", "back", "jump"].includes(action)) {
 			const stop = this.active;
 			if (stop && this.panel && !this.answers.has(stop.index) && this.prefetch?.prioritize(stop.index)) {
-				showPosition(this.panel, stop, undefined, true);
+				this.failures.delete(stop.index);
+				this.startTicker(stop);
 			}
 		}
 		if (command || action === "status" || action === "peek" || action === "dismiss") {
@@ -216,8 +225,12 @@ export class Walkthrough {
 			onAnswer: (index, answer) => {
 				if (this.active?.id !== id) return;
 				this.answers.set(index, answer);
+				this.failures.delete(index);
 				this.changed();
-				if (this.active.index === index && this.panel) showPosition(this.panel, this.active, answer);
+				if (this.active.index === index && this.panel) {
+					this.stopTicker();
+					showPosition(this.panel, this.active, answer);
+				}
 			},
 			onFailure: error => {
 				if (this.active?.id !== id) return;
@@ -225,10 +238,63 @@ export class Walkthrough {
 				if (quotaExceeded(error)) this.pauseForQuota(ctx);
 				else ctx.ui.notify("Walkthrough prefetch stopped. Cached answers remain available. Use :PiWalkExplain to request an explanation.", "warning");
 			},
+			// Only an exhausted quota stops the queue; other failures skip that stop.
+			fatal: quotaExceeded,
+			onStopFailure: (index, error) => {
+				if (this.active?.id !== id) return;
+				this.failures.set(index, error instanceof Error ? error.message : String(error));
+				if (this.active.index === index) this.showFailure(index);
+			},
 		});
 		// Queue the visible stop first. The workers start when the tool turn settles.
 		this.prefetch.prioritize(this.active.index);
-		showPosition(this.panel, this.active, undefined, true);
+		this.startTicker(this.active);
+	}
+
+	// Display-only progress for the current stop in the peek note header.
+	private editorProgress(stop: ActiveStop, text: string) {
+		const client = this.client;
+		if (!client?.isConnected() || !client.supportsInput("navigateWalkthrough", "progress")) return;
+		const progress = text.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 120);
+		void client.callTool("navigateWalkthrough", { action: "progress", id: stop.id, index: stop.index, progress }, 2000).catch(() => {});
+	}
+
+	// "preparing explanation · Ns" while the current stop waits for its
+	// explanation; the editor header shows it once the wait passes 1.5 s.
+	private startTicker(stop: ActiveStop) {
+		this.stopTicker();
+		if (!this.panel || this.answers.has(stop.index)) return;
+		const started = Date.now();
+		const tick = () => {
+			const t = this.ticker, active = this.active;
+			if (!t || !active || active.id !== t.id || active.index !== t.index || this.answers.has(t.index) || !this.panel) return this.stopTicker(false);
+			const detail = `preparing explanation · ${Math.round((Date.now() - started) / 1000)}s`;
+			showPosition(this.panel, active, undefined, detail);
+			if (Date.now() - started >= 1500) { t.sent = true; this.editorProgress(active, detail); }
+		};
+		this.ticker = { id: stop.id, index: stop.index, started, timer: setInterval(tick, 1000), sent: false };
+		this.ticker.timer.unref?.();
+		tick();
+	}
+
+	private stopTicker(clear = true) {
+		const t = this.ticker;
+		if (!t) return;
+		this.ticker = undefined;
+		clearInterval(t.timer);
+		const active = this.active;
+		if (clear && t.sent && active && active.id === t.id && active.index === t.index) this.editorProgress(active, "");
+	}
+
+	// A failed stop stays visible until the next move; visiting it retries.
+	private showFailure(index: number) {
+		const active = this.active;
+		const reason = this.failures.get(index);
+		if (!active || active.index !== index || !reason) return;
+		this.stopTicker(false);
+		const failed = `failed: ${reason.replace(/\.$/, "")} · move or :PiWalkExplain to retry`;
+		if (this.panel) showPosition(this.panel, active, undefined, failed);
+		this.editorProgress(active, "explanation failed · move or :PiWalkExplain");
 	}
 
 	pausePrefetch(): void {
@@ -236,6 +302,7 @@ export class Walkthrough {
 	}
 
 	stopPrefetch(): void {
+		this.stopTicker();
 		if (!this.prefetch) return;
 		this.prefetch.close();
 		this.prefetch = undefined;
@@ -352,7 +419,10 @@ export class Walkthrough {
 		const { stop, explicit } = this.waiting;
 		this.waiting = undefined;
 		if (stop !== this.active || (!explicit && this.answers.has(stop.index))) return;
-		if (!explicit && stop.noteShown && this.prefetch?.id === stop.id && this.prefetch.prioritize(stop.index)) return;
+		if (!explicit && stop.noteShown && this.prefetch?.id === stop.id && this.prefetch.prioritize(stop.index)) {
+			this.failures.delete(stop.index);
+			return;
+		}
 		this.pausePrefetch();
 		const requestId = explicit ? undefined : randomUUID();
 		this.explaining = { id: stop.id, index: stop.index, requestId };
@@ -491,7 +561,10 @@ export class Walkthrough {
 		if (ctx.hasUI && (stop.noteShown || cached)) {
 			this.panel = ctx.ui;
 			// Show the wait immediately, but keep priority changes debounced.
-			showPosition(ctx.ui, stop, cached, editor && !!this.prefetch);
+			// Arriving at a failed stop retries it, so it shows the wait again.
+			this.stopTicker(false);
+			if (!cached && editor && this.prefetch) this.startTicker(stop);
+			else showPosition(ctx.ui, stop, cached, editor && !!this.prefetch);
 		} else {
 			this.clearPanel();
 		}

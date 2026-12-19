@@ -24,6 +24,8 @@ function pool(t) {
 	const worker = new WalkthroughPrefetch({
 		id: "abc", title: "Tour", stops, ctx: { modelRegistry }, model: {}, pi: { appendUsage: u => usage.push(u) },
 		canRead: () => false, answers, onAnswer: (i, text) => answers.set(i, text), onFailure: e => errors.push(e),
+		// As in the extension: only an exhausted quota stops the queue.
+		fatal: e => /usage_limit_reached|usage limit/i.test(String(e)), onStopFailure: (i, e) => errors.push(e),
 	});
 	t.after(() => worker.close());
 	return { worker, calls, answers, errors, usage, order: () => calls.map(c => c.index) };
@@ -154,4 +156,22 @@ test("provider quota stops both workers; cached notes and editor navigation surv
 	await delay(900);
 	assert.ok(requests.length <= 3);
 	await prompt("Question", { ...ack, sees: "Position 5" });
+});
+
+test("walkthrough prefetch is on by default with editor notes, and 0 turns it off", { skip: !plugin, timeout: 20000 }, async t => {
+	// undefined drops the key, so the extension's default applies.
+	const on = await setup(t, plugin, { "pi-ide": { walkthroughNotes: "editor", walkthroughPrefetch: undefined } });
+	await writeFile(join(on.workspace, "rx.c"), "source\n".repeat(10));
+	const declined = on.prompt("decline", start, ack);
+	const dialog = await on.takeDialog("confirm");
+	assert.match(dialog.message, /Prepare panel explanations for 6 stops.*two at a time/);
+	dialog(false);
+	await declined;
+	const off = await setup(t, plugin, { "pi-ide": { walkthroughNotes: "editor", walkthroughPrefetch: 0 } });
+	await writeFile(join(off.workspace, "rx.c"), "source\n".repeat(10));
+	const second = off.prompt("decline", start, ack);
+	const plain = await off.takeDialog("confirm");
+	assert.doesNotMatch(plain.message, /Prepare panel explanations/);
+	plain(false);
+	await second;
 });

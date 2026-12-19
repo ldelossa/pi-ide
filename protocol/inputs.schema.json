@@ -80,9 +80,9 @@
     "navigateWalkthrough": {
       "type": "object", "additionalProperties": false, "required": ["action"],
       "properties": {
-        "action": { "type": "string", "enum": ["next", "back", "end", "jump", "peek", "dismiss", "status"] },
+        "action": { "type": "string", "enum": ["next", "back", "end", "jump", "peek", "dismiss", "status", "progress"] },
         "index": { "type": "integer", "minimum": 1 }, "id": { "type": "string" },
-        "expectedRevision": { "type": "integer", "minimum": 0 }
+        "expectedRevision": { "type": "integer", "minimum": 0 }, "progress": { "type": "string", "maxLength": 120 }
       }
     },
     "readEditorBuffer": {

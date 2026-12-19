@@ -108,7 +108,7 @@ test("the footer status shows the position and pending state, and clears on remo
 	const location = { ...stop(1), path: "/src/" + "長い名前".repeat(10) + ".c" };
 	const before = cardLog.length;
 	showPosition(ui, location, undefined, true);
-	assert.match(statuses.at(-1), /^Stop 1\/10 · .* · preparing$/);
+	assert.match(statuses.at(-1), /^Stop 1\/10 · .* · preparing( explanation · \d+s)?$/);
 	t.mock.timers.tick(2000);
 	assert.equal(cardLog.length, before, "no card until content is ready");
 	showPosition(ui, location, "Ready now.");
@@ -140,19 +140,19 @@ for (const move of [false, true]) {
 		const result = walk.arrival({ id: "tour", stop: stops[0], total: 2 });
 		assert.equal(result.terminate, true);
 		assert.doesNotMatch(result.content[0].text, /Explain this stop now/);
-		assert.match(statuses.at(-1), /^Stop 1\/2 .* · preparing$/);
+		assert.match(statuses.at(-1), /^Stop 1\/2 .* · preparing( explanation · \d+s)?$/);
 		assert.equal(jobs.size, 0);
 		walk.onAgentSettled(false, ctx);
 		assert.deepEqual([...jobs.keys()], [1, 2]);
 		if (move) {
 			walk.update(stops[1], ctx);
-			assert.match(statuses.at(-1), /^Stop 2\/2 .* · preparing$/);
+			assert.match(statuses.at(-1), /^Stop 2\/2 .* · preparing( explanation · \d+s)?$/);
 			tick();
 		} else {
 			walk.update({ ...stops[0], change: "visibility", peekVisible: false }, ctx);
 			tick();
 			walk.update({ ...stops[0], change: "visibility", peekVisible: true }, ctx);
-			assert.match(statuses.at(-1), /^Stop 1\/2 .* · preparing$/);
+			assert.match(statuses.at(-1), /^Stop 1\/2 .* · preparing( explanation · \d+s)?$/);
 		}
 		jobs.get(1)();
 		await drain();
@@ -333,4 +333,67 @@ test("the editor's explanation key flips only the latest card, independently of 
 	toggleLatestCard(ui);
 	assert.doesNotMatch(renderCard(latest), /More detail two/);
 	showPosition(ui);
+});
+
+test("walkthrough prefetch uses generous limits, a failed stop does not stop the tour, and visiting it retries", async t => {
+	initTheme("dark", false);
+	const { walk, idle, statuses, tick } = fixture(t);
+	const stops = [1, 2, 3].map(index => ({ ...stop(index), total: 3 }));
+	const calls = [];
+	const ctx = { ...idle, model: {}, modelRegistry: {
+		streamSimple(_, prompt, options) {
+			const { index } = JSON.parse(prompt.messages[0].content);
+			calls.push({ index, options });
+			const { promise, resolve } = Promise.withResolvers();
+			const attempt = calls.filter(c => c.index === index).length;
+			// Stop 1 fails once (provider error), every other request succeeds.
+			resolve(index === 1 && attempt === 1 ? { stopReason: "error", errorMessage: "Bedrock proxy unavailable", content: [] }
+				: { stopReason: "stop", content: [{ type: "text", text: `Answer ${index}` }] });
+			return { result: () => promise };
+		},
+	} };
+	walk.update({ ...stops[0], origin: "pi" }, ctx);
+	walk.startPrefetch("tour", "RX", stops, ctx, () => false);
+	walk.arrival({ id: "tour", stop: stops[0], total: 3 });
+	walk.onAgentSettled(false, ctx);
+	for (let i = 0; i < 5; i++) await drain();
+	assert.equal(calls[0].options.maxTokens, 4096);
+	assert.deepEqual(calls.map(c => c.index).sort(), [1, 2, 3], "the queue continued past the failure");
+	assert.match(statuses.at(-1), /^Stop 1\/3 .* · failed: Bedrock proxy unavailable · move or :PiWalkExplain to retry$/);
+	// Moving away and back retries the failed stop.
+	walk.update(stops[1], ctx); tick();
+	walk.update(stops[0], ctx); tick();
+	for (let i = 0; i < 5; i++) await drain();
+	assert.equal(calls.filter(c => c.index === 1).length, 2, "visiting retried it");
+	assert.equal(walk.context().includes("Answer 1"), true);
+	walk.reset();
+});
+
+test("a prefetched explanation for the current stop survives unrelated revision bumps", async t => {
+	initTheme("dark", false);
+	enableCards(cardPi);
+	const { walk, idle } = fixture(t);
+	const stops = [1, 2].map(index => ({ ...stop(index), total: 2 }));
+	let release;
+	const ctx = { ...idle, model: {}, modelRegistry: { streamSimple(_, prompt) {
+		const { index } = JSON.parse(prompt.messages[0].content);
+		const { promise, resolve } = Promise.withResolvers();
+		if (index === 1) release = () => resolve({ stopReason: "stop", content: [{ type: "text", text: "Answer 1" }] });
+		return { result: () => promise };
+	} } };
+	walk.update({ ...stops[0], origin: "pi" }, ctx);
+	walk.startPrefetch("tour", "RX", stops, ctx, () => false);
+	walk.arrival({ id: "tour", stop: stops[0], total: 2 });
+	walk.onAgentSettled(false, ctx);
+	// The peek is hidden and shown again: two revision bumps on the same stop.
+	walk.update({ ...stops[0], change: "visibility", peekVisible: false, revision: 2 }, ctx);
+	walk.update({ ...stops[0], change: "visibility", peekVisible: true, revision: 3 }, ctx);
+	const before = cardLog.length;
+	for (let i = 0; i < 5 && !release; i++) await drain();
+	release();
+	for (let i = 0; i < 5; i++) await drain();
+	t.mock.timers.tick(DWELL);
+	assert.match(walk.context() ?? "", /Answer 1/, "kept by stop identity, not revision");
+	assert.ok(cardLog.slice(before).some(c => c.prose === "Answer 1"), "and shown as the current card");
+	walk.reset();
 });

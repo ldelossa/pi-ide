@@ -243,3 +243,32 @@ test("peek replacement, direct pane close, tiny windows and teardown do not leav
 	await runLua("vim.api.nvim_win_close(parent, true)");
 	assert.equal((await snapshot()).count, 1);
 });
+
+test("Pi's progress shows in the peek note header for the current stop only and clears on the next stop", options, async (t) => {
+	const { start, runLua, remote } = await peekFixture(t);
+	await start([{ line: 20 }, { line: 60 }], "PROG");
+	const header = () => remote(`(function() for _,w in ipairs(vim.api.nvim_list_wins()) do
+		local b=vim.api.nvim_win_get_buf(w);if vim.wo[w].winbar:find('Stop',1,true) then return vim.wo[w].winbar end end;return '' end)()`);
+	assert.equal(await remote(`nav.progress({id=1},{id='PROG',index=2,progress='preparing explanation · 3s'})`), "false", "another stop is rejected");
+	assert.equal(await remote(`nav.progress({id=2},{id='PROG',index=1,progress='x'})`), "false", "another client is rejected");
+	assert.equal(await remote(`nav.progress({id=1},{id='PROG',index=1,progress='preparing explanation · 3s'})`), "true");
+	assert.match(await header(), /Stop 1\/2.*%=.*preparing explanation · 3s/);
+	await runLua("nav.move('next')");
+	assert.doesNotMatch(await header(), /preparing/, "a new stop starts without progress");
+	assert.match(await header(), /Stop 2\/2/);
+	await runLua("nav.move('end')");
+});
+
+test("Ctrl-o in the peek and Alt-o anywhere during a tour ask Pi to expand its latest card; Alt-o is removed at the end", options, async (t) => {
+	const { start, runLua, remote } = await peekFixture(t);
+	await runLua(`sent={};require('pi-ide.server.init').send_notification=function(c,m,p) sent[#sent+1]=m..':'..p.id end`);
+	await start([{ line: 20 }, { line: 60 }], "MORE");
+	await runLua(`for _,w in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_config(w).relative~='' and vim.wo[w].winbar:find('Stop',1,true) then vim.api.nvim_set_current_win(w) end end
+		vim.api.nvim_feedkeys(vim.keycode('<C-o>'),'mx',false)
+		vim.api.nvim_set_current_win(parent);vim.api.nvim_feedkeys(vim.keycode('<M-o>'),'mx',false)
+		vim.cmd('PiWalkMore')`);
+	assert.deepEqual(JSON.parse(await remote("vim.json.encode(sent)")).filter(m => m.startsWith("code_review_explanation")), ["code_review_explanation:MORE", "code_review_explanation:MORE", "code_review_explanation:MORE"]);
+	assert.match(await remote(`(function() for _,w in ipairs(vim.api.nvim_list_wins()) do local c=vim.api.nvim_win_get_config(w);if c.relative~='' and vim.wo[w].winbar:find('Stop',1,true) then local t={};for _,x in ipairs(c.footer or {}) do t[#t+1]=x[1] end;return table.concat(t) end end;return '' end)()`), /C-o More in Pi/);
+	await runLua("nav.move('end')");
+	assert.equal(await remote("vim.fn.maparg('<M-o>','n')"), "", "the tour's Alt-o is removed");
+});

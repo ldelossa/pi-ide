@@ -28,9 +28,11 @@ test("pinned Git history uses immediate parents and literal paths; placement cha
 	assert.equal(r.commits[2].hunks[1].status, "A");
 	assert.equal(await git("rev-parse", "HEAD"), base);
 	await assert.rejects(reviewRange(dir, "--all", "topic"), /ref/);
-	await assert.rejects(reviewRange(dir, "topic", "main"), /linear/);
+	await assert.rejects(reviewRange(dir, "topic", "main"), /at least one commit/);
 	await git("merge", "--no-ff", "topic", "-m", "Merge fixture");
-	await assert.rejects(reviewRange(dir, base, "HEAD"), /linear/);
+	// A merge is one first-parent step, listing the commits it brought in.
+	const merged = await reviewRange(dir, base, "HEAD");
+	assert.deepEqual(merged.commits.map(c => [c.merge, c.mergedCount]), [[true, 3]]);
 	assert.match(r.commits[0].message, /Ignore stale search replies/);
 	const a = { explanation: "A full commit explanation.\n\nWith broader context.", hint: "This hunk retains the active controller for cancellation." };
 	assert.deepEqual(reviewPresentation(a), { note: a.hint, panel: a.explanation });
@@ -639,4 +641,35 @@ test("moves within the checked-out commit run no worktree scan; switches check t
 	assert.equal(await git("rev-parse", "HEAD"), range.commits[2].oid, "no switch happened");
 	await rm(join(env.workspace, deleted));
 	await call("end", (await call("status")).revision);
+});
+
+test("/ide-review prune deletes fetched review refs after confirmation, keeping the active review's", options, async t => {
+	const env = await setup(t, plugin);
+	const { git } = await reviewHistory(env.workspace);
+	await git("switch", "-q", "main");
+	for (const n of [1, 2, 3]) await git("update-ref", `refs/pi-ide/review/github/acme/app/${n}`, "topic");
+	const refs = async () => (await git("for-each-ref", "--format=%(refname)", "refs/pi-ide/review/")).split("\n").filter(Boolean);
+	// Decline keeps everything.
+	let run = env.command("/ide-review prune");
+	let dialog = await env.takeDialog("confirm");
+	dialog(false); await run;
+	await env.notification("Kept the fetched review refs");
+	assert.equal((await refs()).length, 3);
+	// With a review open on one of them, that one is kept.
+	const base = await git("rev-parse", "main");
+	const start = env.command(`/ide-review ${base} refs/pi-ide/review/github/acme/app/2`);
+	(await env.takeDialog("confirm"))(true); await start; await env.notification("Review open");
+	run = env.command("/ide-review prune");
+	dialog = await env.takeDialog("confirm");
+	dialog(true); await run;
+	await env.notification("Deleted 2 fetched review refs");
+	assert.deepEqual(await refs(), ["refs/pi-ide/review/github/acme/app/2"]);
+	// Ending mentions the kept ref and prune.
+	await env.runLua('vim.cmd("PiReview end")');
+	await env.notification("/ide-review prune deletes fetched review refs");
+	run = env.command("/ide-review prune");
+	(await env.takeDialog("confirm"))(true); await run;
+	assert.deepEqual(await refs(), []);
+	await env.command("/ide-review prune");
+	await env.notification("No fetched review refs to delete");
 });

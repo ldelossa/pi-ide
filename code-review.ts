@@ -1,4 +1,6 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IdeClient } from "./client.ts";
 import { decodeEditor, navigationSettings, objectSchema, positive, requireTool, textResult } from "./editor-tools.ts";
@@ -18,6 +20,8 @@ type Session = {
 	ctx: ExtensionContext; position?: Snapshot; generation: ReviewGeneration; paused?: boolean;
 	// Background generation of every commit explanation and commit hunk hint.
 	prefetch?: boolean;
+	// The fetched forge ref this review started from, if any.
+	headRef?: string;
 };
 
 // Commit prose stays in Pi; the independently authored hint goes to the editor.
@@ -34,6 +38,8 @@ const PREFETCH_ALL = 60, PREFETCH_WINDOW = 20;
 // The extension never talks to a forge itself; the model resolves the request
 // with the forge's own CLI, fetches it and starts the ordinary local review.
 const FORGE_SPEC = /^[a-z][a-z0-9+.-]{0,30}:\/\/\S+$/i;
+const REVIEW_REFS = "refs/pi-ide/review/";
+const exec = promisify(execFile);
 
 export function forgeBrief(spec: string) {
 	return [
@@ -91,6 +97,10 @@ export class CodeReview {
 			handler: async (args, ctx) => {
 				const [first, second, ...extra] = args.trim().split(/\s+/);
 				try {
+					if (first === "prune" && !second) {
+						ctx.ui.notify(await this.prune(ctx), "info");
+						return;
+					}
 					if (first && !second && FORGE_SPEC.test(first)) {
 						ctx.ui.notify(this.forgeReview(ctx, first), "info");
 						return;
@@ -113,6 +123,22 @@ export class CodeReview {
 				} catch (e) { ctx.ui.notify(e instanceof Error ? e.message : String(e), "warning"); }
 			},
 		});
+	}
+
+	// Delete fetched forge refs (refs/pi-ide/review/*) after confirmation,
+	// keeping the one the active review uses.
+	private async prune(ctx: ExtensionContext) {
+		const { stdout } = await exec("git", ["for-each-ref", "--format=%(refname)", REVIEW_REFS], { cwd: ctx.cwd });
+		const keep = this.session?.headRef;
+		const refs = stdout.split("\n").filter(ref => ref && ref !== keep);
+		if (!refs.length) return keep ? `Only the active review's ref exists (${keep}).` : "No fetched review refs to delete.";
+		const shown = refs.slice(0, 20).map(ref => ref.slice(REVIEW_REFS.length));
+		if (!ctx.hasUI || !await ctx.ui.confirm(`Delete ${refs.length} fetched review ref${refs.length === 1 ? "" : "s"}?`,
+			[...shown, ...(refs.length > 20 ? [`… and ${refs.length - 20} more`] : []), ...(keep ? [`Keeping ${keep} (active review).`] : [])].join("\n"))) {
+			return "Kept the fetched review refs.";
+		}
+		for (const ref of refs) await exec("git", ["update-ref", "-d", "--", ref], { cwd: ctx.cwd });
+		return `Deleted ${refs.length} fetched review ref${refs.length === 1 ? "" : "s"}.`;
 	}
 
 	private forgeReview(ctx: ExtensionContext, spec: string) {
@@ -147,12 +173,15 @@ export class CodeReview {
 			"Opening hunks switches this checkout (all tabs and terminals) to the selected commit, without further prompts. End restores the original branch or commit if clean.",
 			generationNote,
 			`Commit messages, patches and bounded pinned-file context from this range, including related unvisited hunks, may be sent to ${ctx.model?.id ?? "the selected model"} for explanations and use quota. No publishing.`,
-			...range.commits.map(c => `${c.oid.slice(0, 8)}  ${c.subject}`),
+			...(range.commits.length > 30 ? [`Large range: ${range.commits.length} commits. Hints are prefetched in a moving window around your position.`] : []),
+			...range.commits.slice(0, 30).map(c => `${c.oid.slice(0, 8)}  ${c.merge ? "(merge) " : ""}${c.subject}`),
+			...(range.commits.length > 30 ? [`… and ${range.commits.length - 30} more`] : []),
 		].join("\n"));
 		if (!approved) return "Code review declined. Do not retry.";
 		signal?.throwIfAborted();
 		if (this.session || this.blocked() || this.current() !== client) throw new Error("Review or editor state changed.");
-		const s: Session = { client, id: randomUUID(), ctx, range, stops, generation: undefined! };
+		const s: Session = { client, id: randomUUID(), ctx, range, stops, generation: undefined!,
+			...(head.startsWith(REVIEW_REFS) ? { headRef: head } : {}) };
 		s.generation = new ReviewGeneration(range, (kind, content, signal) => this.generate(s, kind, content, signal));
 		this.session = s;
 		try {
@@ -231,7 +260,10 @@ export class CodeReview {
 		if (!s || s.client !== this.current() || !p || p.id !== s.id || !Number.isInteger(p.revision)) return;
 		const old = s.position;
 		if (old && old.revision >= p.revision) return;
-		if (p.ended) return this.reset();
+		if (p.ended) {
+			if (s.headRef) s.ctx.ui.notify(`Kept ${s.headRef}. /ide-review prune deletes fetched review refs.`, "info");
+			return this.reset();
+		}
 		if (!this.scope(s, p.commit) || (!p.overview && !s.stops[p.index - 1])) return;
 		s.position = p;
 		if (p.index === old?.index && p.overview === old.overview && p.commit === old.commit) {

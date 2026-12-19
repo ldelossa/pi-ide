@@ -196,7 +196,7 @@ Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`
   "pi-ide": {
     "revealFile": "ask",
     "walkthroughNotes": "chat",
-    "walkthroughPrefetch": 0,
+    "walkthroughPrefetch": 2,
     "reviewPrefetch": true
   }
 }
@@ -217,10 +217,12 @@ Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`
   Scrolling the anchor out of view hides the peek, not the walkthrough.
   `:PiWalkPeek` reopens the current stop.
   If the editor lacks room, the note remains in Pi.
-- `walkthroughPrefetch` (experimental): set to `2` with `walkthroughNotes: "editor"` to prepare explanations for the entire tour, two at a time.
-  The default `0` generates explanations only on demand.
-  Prefetch always asks for confirmation, even with automatic reveals.
-  It spends model quota on unvisited stops and can restart cancelled requests.
+- `walkthroughPrefetch`: on by default with `walkthroughNotes: "editor"`. Pi prepares explanations for the whole tour in the background, two at a time, the stop you are on first.
+  Set `0` to generate explanations only on demand.
+  Prefetch always asks for confirmation, even with automatic reveals, and spends model quota on unvisited stops.
+  A failed stop does not stop the tour's prefetch: it is skipped and retried when you visit it, and only an exhausted quota stops the queue.
+  While a stop waits, Pi's status line shows "preparing explanation · Ns" (and the failure reason if it fails); after 1.5 s the peek note header shows the same.
+  `Ctrl-o` in the peek, `Alt-o` anywhere during a tour, or `:PiWalkMore` expands or collapses the latest explanation card in Pi.
 - `reviewPrefetch`: on by default. After you confirm a code review, Pi generates every commit explanation and every commit hunk's hint in the background, at most two model calls at once: first the commit you are on and the hints for its two hunks nearest you, then the other commits' explanations, then the remaining hints nearest first.
   What you are waiting for always goes first, moving never cancels background work, and a failed item is retried only when you visit it.
   Ranges needing more than 60 calls prefetch every commit explanation but only the hints of the 20 commit hunks nearest to you, a window that moves as you do; the confirmation says which applies.
@@ -382,12 +384,15 @@ End with `Q` before closing the editor.
 Disconnect attempts a safe restore; if blocked, resolve the changes yourself and use `:PiReview end` again.
 If the editor exits unexpectedly, the next start suggests `:PiReview recover`, which restores the original branch or commit with the same safety checks.
 Reviewed marks persist across sessions for unchanged hunks; answers are not persisted.
+Forge reviews fetch into one ref per request (`refs/pi-ide/review/FORGE/OWNER/REPO/N`); `/ide-review prune` lists and deletes them after confirmation, keeping the active review's ref.
 Opening another file from the review source (`:edit`, `gd`, pickers) uses a separate exploration tab, so the review layout is never replaced.
 Keys are configurable in the Neovim plugin's `setup()`.
 
-This first pass supports local linear ranges of up to 30 commits and 512 KiB of UTF-8 text patches.
-Binary files, submodules, symlinks, mode-only and empty-file changes are listed but not reviewable; a range needs at least one text hunk.
-Merges are unsupported. Renames appear as deletion and addition.
+Ranges have no commit limit, up to 4 MiB of UTF-8 text patches; above 30 commits the confirmation warns and the large-range prefetch window applies.
+The range follows the head's first-parent history from the base: a merge commit is reviewed as its diff against its first parent, and the commits it brought in are listed in its overview and details popup, not stepped through.
+A base off that first-parent line is refused.
+Renamed files are one entry (`R old → new`) whose hunks are only their real changes; the parent pane reads the old path.
+Binary files, submodules, symlinks, mode-only and empty-file changes, and unchanged renames, are listed but not reviewable; a range needs at least one text hunk.
 Use a recent Git that supports `--no-lazy-fetch` and `switch --no-overwrite-ignore`.
 There are no remote PR actions or background requests for unvisited hunks.
 
