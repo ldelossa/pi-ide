@@ -136,12 +136,12 @@ test("prefetch needs consent even in auto mode and handles stop 1 without a chat
 	});
 	assert.deepEqual(payloads.map(p => p.index).sort(), [1, 2, 3, 4, 5, 6]);
 	assert.ok(payloads.every(p => p.savedSource.includes("source_marker")));
-	await runLua("vim.cmd('PiWalkJump 6')");
+	await runLua("vim.cmd('PiWalk jump 6')");
 	await delay(900);
 	assert.equal(requests.length, 9);
 	assert.doesNotMatch(JSON.stringify(await messages()), /Generated answer|pi-ide.walkthrough-explain/);
 	await prompt("How does that work?", { ...ack, sees: "Generated answer for this stop" });
-	await runLua("vim.cmd.PiWalkEnd()");
+	await runLua("vim.cmd('PiWalk end')");
 });
 
 test("provider quota stops both workers; cached notes and editor navigation survive", { skip: !plugin, timeout: 15000 }, async t => {
@@ -152,7 +152,7 @@ test("provider quota stops both workers; cached notes and editor navigation surv
 	(await takeDialog("confirm"))(true);
 	await visit;
 	await notification("Usage limit reached");
-	await runLua("vim.cmd('PiWalkJump 5')");
+	await runLua("vim.cmd('PiWalk jump 5')");
 	await delay(900);
 	assert.ok(requests.length <= 3);
 	await prompt("Question", { ...ack, sees: "Position 5" });

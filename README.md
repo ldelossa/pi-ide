@@ -141,15 +141,15 @@ The IDE status line in Pi shows progress, visibility when available and the numb
 
 | Action | Neovim | Pi command |
 |---|---|---|
-| Move | `:PiWalkNext`, `:PiWalkPrev` | `/ide-walk next`, `/ide-walk prev` |
-| Jump | `:PiWalkJump 4` | `/ide-walk jump 4` |
-| Hide | `q` or `:PiWalkDismiss` | `/ide-walk dismiss` |
-| Reopen | `:PiWalkPeek` | `/ide-walk peek` |
-| End | `Q` or `:PiWalkEnd` | `/ide-walk end` |
-| Inspect | Peek header | `/ide-walk status` |
+| Move | `:PiWalk next`, `:PiWalk prev` | ask in chat |
+| Jump | `:PiWalk jump 4` | ask in chat |
+| Hide or reopen | `q`, or `:PiWalk peek` (toggles) | |
+| Regenerate | `R` in the peek, or `:PiWalk explain` | `/ide-walk explain` |
+| Expand the latest card | `Ctrl-o` in the peek, `Alt-o`, or `:PiWalk more` | `Ctrl+O` |
+| End | `Q` or `:PiWalk end` | `/ide-walk end` |
 
-These Pi commands send editor requests without starting an agent turn.
-You can also request the same actions in chat.
+Navigation lives in the editor; `/ide-walk` keeps `explain` and `end` (with tab completion).
+You can also request moves in chat.
 Hiding the peek preserves the stop, permission, cache and background work.
 Ending the tour releases all four without disconnecting the IDE or erasing chat history.
 
@@ -168,8 +168,8 @@ Questions and explicit explanation requests are not interrupted.
 Pi keeps only the latest pending destination, and sending a question cancels that pending explanation.
 
 Returning to a stop in the editor places its card again, from the cache and without another model call, unless the latest card already is that stop.
-Use `/ide-answer` in Pi to read the full cached answer (`j`/`k` to scroll, `q` to close).
-Ask a question in chat to follow up, or run `:PiWalkExplain` in Neovim to request a fresh answer.
+Expand the card (Ctrl+O in Pi, `Ctrl-o`/`Alt-o` in Neovim) to read the full cached answer.
+Ask a question in chat to follow up, or press `R` in the peek (`:PiWalk explain`, `/ide-walk explain`) to request a fresh answer.
 The cache belongs to the active walkthrough and clears when it ends, is replaced or disconnects.
 
 ### Explanation cards
@@ -215,14 +215,14 @@ Configure these preferences in **user** Pi settings (`~/.pi/agent/settings.json`
   Use `Ctrl-u` and `Ctrl-d` to scroll the note from the list, `<leader>l` to switch panes and `q` to dismiss.
   Use `Ctrl-w k` to explore the source and `Ctrl-w p` to return without dismissing.
   Scrolling the anchor out of view hides the peek, not the walkthrough.
-  `:PiWalkPeek` reopens the current stop.
+  `:PiWalk peek` reopens the current stop.
   If the editor lacks room, the note remains in Pi.
 - `walkthroughPrefetch`: on by default with `walkthroughNotes: "editor"`. Pi prepares explanations for the whole tour in the background, two at a time, the stop you are on first.
   Set `0` to generate explanations only on demand.
   Prefetch always asks for confirmation, even with automatic reveals, and spends model quota on unvisited stops.
   A failed stop does not stop the tour's prefetch: it is skipped and retried when you visit it, and only an exhausted quota stops the queue.
   While a stop waits, Pi's status line shows "preparing explanation · Ns" (and the failure reason if it fails); after 1.5 s the peek note header shows the same.
-  `Ctrl-o` in the peek, `Alt-o` anywhere during a tour, or `:PiWalkMore` expands or collapses the latest explanation card in Pi.
+  `Ctrl-o` in the peek, `Alt-o` anywhere during a tour, or `:PiWalk more` expands or collapses the latest explanation card in Pi.
 - `reviewPrefetch`: on by default. After you confirm a code review, Pi generates every commit explanation and every commit hunk's hint in the background, at most two model calls at once: first the commit you are on and the hints for its two hunks nearest you, then the other commits' explanations, then the remaining hints nearest first.
   What you are waiting for always goes first, moving never cancels background work, and a failed item is retried only when you visit it.
   Ranges needing more than 60 calls prefetch every commit explanation but only the hints of the 20 commit hunks nearest to you, a window that moves as you do; the confirmation says which applies.
@@ -321,7 +321,7 @@ Consistent pane-local headers identify the review, source and parent revision wi
 The active colorscheme supplies review surfaces, selection, metadata and Git colors; the compact hint keeps shared walkthrough chrome with a review-only contrasting text surface.
 
 From a source window use `:PiReview next`, `:PiReview back`, `:PiReview jump 3`, `:PiReview mark`, `:PiReview overview` or `:PiReview end`.
-Pi supports the same actions via `/ide-review`, plus `status` and `explain`.
+In Pi, `/ide-review` starts a review and keeps `explain`, `prune` and `end`, with tab completion; navigation lives in Neovim (`:PiReview`).
 `navigate_code_review` exposes navigation to Pi for explicit requests.
 Use `:PiReview layout next` or a layout name to change presentation, `:PiReview nav` to toggle navigation and `:PiReview note` to toggle the explanation.
 Source-buffer shortcuts use `<LocalLeader>rn` for navigation, `<LocalLeader>rl` for cycling, `<LocalLeader>r1` through `r3` for a preset and `<LocalLeader>re` for the explanation.
@@ -335,7 +335,7 @@ Icons and numeric columns stay fixed while labels truncate to fit, including Uni
 
 With `reviewPrefetch` (the default), explanations and hints are usually ready before you arrive.
 Otherwise, after a short pause on a commit overview or hunk, Pi generates larger prose about the complete commit: its goal or algorithm, how the files and hunks fit together, and supported concerns.
-That explanation is cached once per commit; it is the expanded body of each hunk's card and is readable with `/ide-answer` as you move between its hunks.
+That explanation is cached once per commit; it is the expanded body of each hunk's card (Ctrl+O in Pi, `Ctrl-o`/`Alt-o` in Neovim) as you move between its hunks.
 Each opened hunk receives a separately generated, terse hint explaining how its changed lines contribute to the surrounding algorithm or goal.
 Hints use the commit explanation, pinned file context and selected patch, rather than repeating the commit summary or extracting its first paragraph.
 
@@ -375,8 +375,8 @@ If a layout cannot be attached, the review falls back to inline with navigation 
 
 Generation uses quota.
 Returning to a visited commit or explained hunk reuses its session cache.
-Use `/ide-answer` to read the full cached commit explanation in Pi.
-In the overview, `/ide-review explain` regenerates commit prose and invalidates that commit's dependent hints.
+Expand the latest card to read the full cached commit explanation.
+In the overview, `R` (`:PiReview explain`, `/ide-review explain`) regenerates commit prose and invalidates that commit's dependent hints.
 On an open hunk, it regenerates only that hunk's hint using the cached commit explanation.
 Navigation still works without successful model responses.
 

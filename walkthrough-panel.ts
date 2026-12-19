@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import { getMarkdownTheme, type ExtensionAPI, type ExtensionUIContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { Box, Key, Markdown, matchesKey, Spacer, Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
+import { Box, Markdown, Spacer, Text, type Component } from "@earendil-works/pi-tui";
 
 type Position = { kind?: string; index: number; total: number; path: string; line: number; note?: string };
 
@@ -145,30 +145,4 @@ function cardPosition(ui: ExtensionUIContext, stop?: Position, answer?: string, 
 // Never another model request or a chat message the model reads.
 export function showPosition(ui: ExtensionUIContext, stop?: Position, answer?: string, preparing: boolean | string = false, summary?: string): void {
 	cardPosition(ui, stop, answer, preparing, summary);
-}
-
-export async function showAnswer(ui: ExtensionUIContext, stop: Position, answer: string, signal: AbortSignal): Promise<void> {
-	await ui.custom<void>((tui, theme, _keys, done) => {
-		const body = markdown(answer);
-		let offset = 0;
-		const close = () => done();
-		signal.addEventListener("abort", close, { once: true });
-		return {
-			dispose: () => signal.removeEventListener("abort", close),
-			invalidate: () => body.invalidate(),
-			render(width) {
-				const rows = Math.max(1, tui.terminal.rows - 5);
-				const lines = body.render(Math.max(width, 1));
-				offset = Math.max(0, Math.min(offset, lines.length - rows));
-				return [theme.fg("accent", truncateToWidth(heading(stop), width)),
-					...lines.slice(offset, offset + rows), theme.fg("muted", truncateToWidth("j/k scroll · q close", width))];
-			},
-			handleInput(input) {
-				if (matchesKey(input, Key.escape) || input === "q" || matchesKey(input, Key.enter)) return done();
-				if (input === "j" || matchesKey(input, Key.down)) offset++;
-				if (input === "k" || matchesKey(input, Key.up)) offset--;
-				tui.requestRender();
-			},
-		};
-	}, { overlay: true, overlayOptions: { width: "90%" } });
 }

@@ -80,15 +80,6 @@ test("peek visits are session-only; the cached card and local reader do not repl
 	assert.match(renderCard(card), /Note 1[\s\S]*Ctrl\+O for more/);
 	assert.match(renderCard(card, true), /Last word/);
 	assert.doesNotMatch(walk.context(), /hidden reasoning/);
-	let closed = false;
-	ui.custom = async factory => {
-		const reader = factory(tui, plain, {}, () => { closed = true; });
-		for (let i = 0; i < 80; i++) reader.handleInput("j");
-		assert.match(reader.render(36).join("\n"), /Last word/);
-		reader.handleInput("q");
-	};
-	await walk.showCached(idle);
-	assert.ok(closed);
 	walk.onUserInput();
 	assert.equal(statuses.at(-1), undefined, "typing clears the position status");
 	assert.match(walk.context(), /Saved answer/);
@@ -359,7 +350,7 @@ test("walkthrough prefetch uses generous limits, a failed stop does not stop the
 	for (let i = 0; i < 5; i++) await drain();
 	assert.equal(calls[0].options.maxTokens, 4096);
 	assert.deepEqual(calls.map(c => c.index).sort(), [1, 2, 3], "the queue continued past the failure");
-	assert.match(statuses.at(-1), /^Stop 1\/3 .* · failed: Bedrock proxy unavailable · move or :PiWalkExplain to retry$/);
+	assert.match(statuses.at(-1), /^Stop 1\/3 .* · failed: Bedrock proxy unavailable · R or \/ide-walk explain to retry$/);
 	// Moving away and back retries the failed stop.
 	walk.update(stops[1], ctx); tick();
 	walk.update(stops[0], ctx); tick();

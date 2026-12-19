@@ -163,7 +163,7 @@ test("Ctrl-O in review panes and Alt-O in the source ask Pi to expand the latest
 	await env.runLua(`local tree;for _,w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do local i=require('pi-ide.owned_buffers').info(vim.api.nvim_win_get_buf(w));if i and i.role=='tree' then tree=w end end
 		vim.api.nvim_set_current_win(tree);vim.api.nvim_feedkeys(vim.keycode('<C-o>'),'mx',false)
 		vim.api.nvim_set_current_win(require('pi-ide.code_review').source_window(tree));vim.api.nvim_feedkeys(vim.keycode('<M-o>'),'mx',false)
-		vim.cmd('PiReview explanation')`);
+		vim.cmd('PiReview more')`);
 	await env.remote("vim.wait(200)");
 	assert.deepEqual(events, [{ id: "expand" }, { id: "expand" }, { id: "expand" }]);
 	await call("end", (await call("status")).revision);

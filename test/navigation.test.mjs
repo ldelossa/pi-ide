@@ -178,10 +178,10 @@ test("usage limit keeps notes and navigation working without further model calls
 	await writeFile(join(workspace, "rx.c"), "one\ntwo\n");
 	const stops = [1, 2].map((line) => ({ path: "rx.c", line, note: `Original note ${line}` }));
 	await prompt("Show RX", invoke("start_walkthrough", { title: "RX", stops }), ack);
-	await neovimTurn("vim.cmd.PiWalkNext()", { error: "Codex error: The usage limit has been reached" });
+	await neovimTurn("vim.cmd('PiWalk next')", { error: "Codex error: The usage limit has been reached" });
 	assert.match((await notification("Walkthrough notes and navigation")).message, /resume/);
 	const count = requests.length;
-	await runLua("vim.cmd.PiWalkPrev(); vim.cmd.PiWalkNext()");
+	await runLua("vim.cmd('PiWalk prev'); vim.cmd('PiWalk next')");
 	assert.equal(await remote(sourceLine), "2");
 	// A user turn is also a barrier for the preceding editor notifications.
 	await prompt("Explain this stop", { ...ack, sees: "Original note 2" });
@@ -190,7 +190,7 @@ test("usage limit keeps notes and navigation working without further model calls
 	assert.ok(history.some((m) => m.stopReason === "error" && m.errorMessage.includes("usage limit")));
 	assert.equal(history.some((m) => m.customType === "pi-ide.walkthrough-note"), false);
 	assert.equal(history.filter((m) => m.customType === "pi-ide.walkthrough-explain").length, 1);
-	await neovimTurn("vim.cmd.PiWalkPrev(); vim.cmd.PiWalkNext()", { ...ack, sees: "Explain stop 2/2" });
+	await neovimTurn("vim.cmd('PiWalk prev'); vim.cmd('PiWalk next')", { ...ack, sees: "Explain stop 2/2" });
 	assert.equal(requests.length, count + 2);
 });
 
@@ -290,7 +290,7 @@ test("one approval covers listed files, not outside files or later walks", { ski
 	assert.equal((await start(["a.c"])).isError, false);
 	await decline("b.c");
 	await withoutPrompt(reveal("a.c"));
-	await runLua("vim.cmd.PiWalkEnd()");
+	await runLua("vim.cmd('PiWalk end')");
 	await decline("a.c");
 });
 
@@ -312,7 +312,7 @@ test("walkthrough approval, editor notes, chat and editor navigation, and live b
 	assert.equal(toolResult(await start)?.isError, false);
 	assert.equal(await remote(line), "2");
 	assert.equal(await remote("tostring(require('pi-ide.peek').is_open())"), "true");
-	await neovimTurn("vim.cmd.PiWalkNext()");
+	await neovimTurn("vim.cmd('PiWalk next')");
 	const chat = await prompt("Explain this stop without moving", { text: "Still at the second stop", sees: '<ide_walkthrough>' });
 	assert.match(JSON.stringify(chat), /Still at the second stop/);
 	assert.equal(await remote(sourceFile), "b.txt");
@@ -331,7 +331,7 @@ test("walkthrough approval, editor notes, chat and editor navigation, and live b
 	await runLua("require('pi-ide.navigation').jump(2)");
 	const jumped = await prompt("Which stop is active?", { text: "second stop", sees: "b.txt" });
 	assert.match(JSON.stringify(jumped), /second stop/);
-	await runLua("vim.cmd.PiWalkEnd()");
+	await runLua("vim.cmd('PiWalk end')");
 	assert.equal(await remote("#vim.api.nvim_list_wins()"), "1");
 });
 
@@ -362,13 +362,13 @@ test("Neovim UI text: walkthrough notes, status window, and diff panes", { skip:
 	const noteOne = await floating("Note one");
 	assert.match(noteOne, /Note one/);
 
-	await neovimTurn("vim.cmd.PiWalkNext()");
+	await neovimTurn("vim.cmd('PiWalk next')");
 	const noteTwo = await floating("Note two");
 	assert.match(noteTwo, /Note two/);
 
-	await runLua("vim.cmd.PiWalkDismiss()");
+	await runLua("vim.cmd('PiWalk peek')");
 	assert.equal(await floating("Note two"), "");
-	await runLua("vim.cmd.PiWalkEnd()");
+	await runLua("vim.cmd('PiWalk end')");
 
 	// PiStatus floating window renders running state.
 	await runLua("require('pi-ide').status()");
@@ -587,30 +587,30 @@ test("rapid movements abort the obsolete automatic request and explain only the 
 	await prompt("Start", invoke("start_walkthrough", { title: "RX", stops }), ack);
 	const count = requests.length;
 	let disconnected = false;
-	await neovimTurn("vim.cmd.PiWalkNext()", {
+	await neovimTurn("vim.cmd('PiWalk next')", {
 		...ack, sees: "Explain stop 2/5", before: async (res) => {
 			res.once("close", () => { disconnected = !res.writableEnded; });
-			await runLua("vim.cmd.PiWalkNext(); vim.cmd.PiWalkNext(); vim.cmd.PiWalkNext(); vim.cmd.PiWalkPrev(); vim.cmd.PiWalkNext()");
+			await runLua("vim.cmd('PiWalk next'); vim.cmd('PiWalk next'); vim.cmd('PiWalk next'); vim.cmd('PiWalk prev'); vim.cmd('PiWalk next')");
 			await delay(1600); // the next request must arrive before this answer
 		},
 	}, { text: "Final answer at 5", sees: "Explain stop 5/5", before: () => assert.ok(disconnected) });
 	assert.equal(await remote(sourceLine), "5");
 	assert.equal(requests.length, count + 2);
-	await runLua("vim.cmd.PiWalkPrev(); vim.cmd.PiWalkNext(); vim.cmd('PiWalkJump 1')");
+	await runLua("vim.cmd('PiWalk prev'); vim.cmd('PiWalk next'); vim.cmd('PiWalk jump 1')");
 	await delay(850);
 	assert.equal(requests.length, count + 2); // initial Pi stop already explained
-	await neovimTurn("vim.cmd.PiWalkExplain()", { ...ack, sees: "Explain stop 1/5" });
+	await neovimTurn("vim.cmd('PiWalk explain')", { ...ack, sees: "Explain stop 1/5" });
 	assert.equal(await remote(sourceLine), "1");
 	const history = await messages();
 	assert.ok(history.some(m => m.role === "assistant" && m.stopReason === "aborted"));
 	assert.equal(history.some(m => m.customType === "pi-ide.walkthrough-note"), false);
 	assert.deepEqual(history.filter(m => m.customType === "pi-ide.walkthrough-explain").map(m => m.details.index), [2, 5, 1]);
-	await runLua("vim.cmd('PiWalkJump 5')");
+	await runLua("vim.cmd('PiWalk jump 5')");
 	await delay(850);
 	assert.equal(requests.length, count + 3);
 	await prompt("Why did it do that?", ack);
 	assert.match(JSON.stringify(requests.at(-1).messages.at(-1)), /previousExplanation.*Final answer at 5/);
-	await runLua("vim.cmd('PiWalkJump 3')");
+	await runLua("vim.cmd('PiWalk jump 3')");
 	await prompt("Question instead", { ...ack, sees: "Position 3" });
 	await delay(850);
 	assert.equal(requests.length, count + 5);
@@ -636,7 +636,7 @@ test("a nonsequential list jump triggers one explanation, then Pi advances from 
 	await prompt("Show me line 2", invoke("reveal_file", { path: "rx.c", line: 2 }), ack);
 	assert.equal(await remote("tostring(require('pi-ide.peek').is_open())"), "false");
 	assert.match(context(), /Position 5/);
-	await runLua("vim.cmd.PiWalkPeek()");
+	await runLua("vim.cmd('PiWalk peek')");
 	assert.equal(await remote("vim.api.nvim_win_get_cursor(0)[1]"), "5");
 	const notes = (await messages()).filter((m) => m.customType === "pi-ide.walkthrough-note");
 	assert.equal(notes.length, 0);
@@ -661,7 +661,7 @@ test("immediate context follows reveals and jumps; invalid stops never auto-adva
 	assert.match(context(), /one\.c<\/file>.*buffer_modified/);
 	assert.doesNotMatch(context(), /two\.c/);
 	const move = (action, index) => tool("navigate_walkthrough", { action, index });
-	assert.match(JSON.stringify(await move("next")), /Stop 2:.*PiWalkJump/);
+	assert.match(JSON.stringify(await move("next")), /Stop 2:.*:PiWalk jump N/);
 	assert.equal(await remote("vim.fn.line('.')"), "1");
 	assert.equal((await move("jump")).isError, true);
 	assert.equal((await move("jump", 3)).isError, false);
@@ -669,7 +669,7 @@ test("immediate context follows reveals and jumps; invalid stops never auto-adva
 	assert.equal(await remote("vim.fn.line('.')"), "3");
 	await neovimTurn('vim.api.nvim_feedkeys("j","xt",false)');
 	assert.match(context(), /fourth/);
-	await runLua('vim.cmd("PiWalkJump 1")');
+	await runLua('vim.cmd("PiWalk jump 1")');
 	await prompt("What changed here?", ack);
 	assert.match(context(), /one\.c<\/file>.*buffer_modified/);
 });

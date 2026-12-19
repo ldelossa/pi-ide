@@ -457,7 +457,7 @@ test("the footer shows what is being prepared and for how long, and keeps a fail
 	await env.status(/^Hunk 1\/\d+ · .* · preparing commit explanation · \d+s$/);
 	await env.status(/preparing commit explanation · [1-9]\d*s$/);
 	release();
-	const failed = await env.status(/· failed: .* · move or \/ide-review explain to retry$/);
+	const failed = await env.status(/· failed: .* · R or \/ide-review explain to retry$/);
 	assert.match(failed.statusText, /Bedrock proxy unavailable|failed/);
 	assert.equal(await env.remote("require('pi-ide.review_note').is_open()"), "false");
 	await env.runLua('vim.cmd("PiReview end")');
@@ -540,7 +540,7 @@ test("the editor header shows progress after a short wait, clears it on arrival,
 	assert.equal(await env.remote("vim.json.encode(vim.api.nvim_win_get_cursor(require('pi-ide.code_review').source_window(vim.api.nvim_get_current_win())))"), cursor, "no cursor or row change");
 	// The next hunk's hint fails: the failure stays in the header until a move.
 	await env.runLua('vim.cmd("PiReview next")');
-	await waitHeader(/hint failed · move or \/ide-review explain/);
+	await waitHeader(/hint failed · R retry/);
 	await env.runLua('vim.cmd("PiReview back")');
 	assert.doesNotMatch(await header(), /failed/, "a move clears it");
 	await env.runLua('vim.cmd("PiReview end")');

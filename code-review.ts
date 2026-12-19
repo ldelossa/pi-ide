@@ -7,7 +7,7 @@ import { decodeEditor, navigationSettings, objectSchema, positive, requireTool, 
 import { reviewRange, type ReviewRange } from "./review-range.ts";
 import { REVIEW_BRANCH_PROMPT, REVIEW_COMMIT_PROMPT, REVIEW_HINT_PROMPT } from "./review-explanation.ts";
 import { ReviewGeneration, type ReviewGenerationKind } from "./review-generation.ts";
-import { showAnswer, showPosition } from "./walkthrough-panel.ts";
+import { showPosition } from "./walkthrough-panel.ts";
 
 type Snapshot = {
 	id: string; revision: number; index: number; overview: boolean; commit: number; reviewed: number; ended: boolean;
@@ -62,7 +62,6 @@ export class CodeReview {
 	private timer?: ReturnType<typeof setTimeout>;
 	private progress?: ReturnType<typeof setInterval>;
 	private request?: AbortController;
-	private reader?: AbortController;
 	private captured?: Snapshot;
 	private readonly pi: ExtensionAPI;
 	private readonly current: () => IdeClient | null;
@@ -93,7 +92,17 @@ export class CodeReview {
 			},
 		});
 		pi.registerCommand("ide-review", {
-			description: "Review BASE HEAD locally, a forge change (github://OWNER/REPO/N or a PR/MR link), or next/back/jump N/mark/overview/status/explain/end",
+			description: "Review BASE HEAD, a forge change (github://OWNER/REPO/N or a PR/MR link), or: explain (regenerate), prune (fetched refs), end",
+			getArgumentCompletions: (prefix: string) => {
+				// Only the first word has fixed choices; BASE HEAD and links are free text.
+				if (/\s/.test(prefix)) return null;
+				const items = [
+					{ value: "explain", label: "explain", description: "Regenerate the current hint or explanation (retry, resume after a model change)" },
+					{ value: "prune", label: "prune", description: "Delete fetched refs/pi-ide/review refs (asks first)" },
+					{ value: "end", label: "end", description: "End the review and restore the checkout" },
+				].filter(item => item.value.startsWith(prefix));
+				return items.length ? items : null;
+			},
 			handler: async (args, ctx) => {
 				const [first, second, ...extra] = args.trim().split(/\s+/);
 				try {
@@ -105,24 +114,31 @@ export class CodeReview {
 						ctx.ui.notify(this.forgeReview(ctx, first), "info");
 						return;
 					}
-					if (extra.length) throw new Error("Usage: /ide-review BASE HEAD");
-					if (first === "explain" && !second) {
-						const s = this.session;
-						if (!s?.position) throw new Error("Open a review first.");
-						this.cancel();
-						s.ctx = ctx;
-						if (s.position.overview) s.generation.forgetCommit(s.position.commit);
-						// An explicit request also resumes work paused by a model change.
-						if (s.paused) { s.paused = false; if (s.prefetch) s.generation.startPrefetch(); }
-						void this.explain(s, s.position, true);
+					if (first === "explain" && !second) { this.regenerate(ctx); return; }
+					if (first === "end" && !second) {
+						ctx.ui.notify(await this.navigate("end", undefined, this.session?.position), "info");
 						return;
 					}
-					const message = second && first !== "jump" ? await this.start(ctx, first, second)
-						: await this.navigate(first || "status", second ? Number(second) : undefined, this.session?.position);
-					ctx.ui.notify(message, "info");
+					if (!first || !second || extra.length) {
+						throw new Error("Usage: /ide-review BASE HEAD | FORGE://OWNER/REPO/N | LINK | explain | prune | end");
+					}
+					ctx.ui.notify(await this.start(ctx, first, second), "info");
 				} catch (e) { ctx.ui.notify(e instanceof Error ? e.message : String(e), "warning"); }
 			},
 		});
+	}
+
+	// Regenerate the current hint (or, on an overview, the commit explanation
+	// and its hints). Also resumes generation paused by a model change. Runs
+	// from /ide-review explain and from the editor's explain key (R / Alt-r).
+	regenerate(ctx?: ExtensionContext) {
+		const s = this.session;
+		if (!s?.position) { (ctx ?? s?.ctx)?.ui.notify("Open a review first.", "warning"); return; }
+		this.cancel();
+		if (ctx) s.ctx = ctx;
+		if (s.position.overview) s.generation.forgetCommit(s.position.commit);
+		if (s.paused) { s.paused = false; if (s.prefetch) s.generation.startPrefetch(); }
+		void this.explain(s, s.position, true);
 	}
 
 	// Delete fetched forge refs (refs/pi-ide/review/*) after confirmation,
@@ -236,7 +252,6 @@ export class CodeReview {
 		clearTimeout(this.timer);
 		clearInterval(this.progress);
 		this.request?.abort();
-		this.reader?.abort();
 	}
 
 	modelChanged() {
@@ -283,7 +298,8 @@ export class CodeReview {
 		const hint = p.overview ? undefined : s.generation.hintCached(p.index);
 		if (hint !== undefined && explanation !== undefined) void this.present(s, p.index, hint);
 		else if (s.paused) {
-			s.ctx.ui.notify("Model changed. Use /ide-review explain to request uncached review content explicitly.", "info");
+			// The confirmation named the model; a new one needs an explicit go-ahead.
+			s.ctx.ui.notify("Review explanations paused after a model change · R or /ide-review explain to resume.", "info");
 		} else this.timer = setTimeout(() => this.explain(s, p), 600);
 	}
 
@@ -299,18 +315,6 @@ export class CodeReview {
 		const commits = s.stops.length - combined;
 		if (index > commits) return { path: hunk.path, line: hunk.line, index: index - commits, total: combined, kind: "All changes hunk" };
 		return { path: hunk.path, line: hunk.line, index, total: commits, kind: "Hunk" };
-	}
-
-	async readAnswer(ctx: ExtensionContext) {
-		const s = this.session, p = s?.position;
-		if (!s || !p) return false;
-		const explanation = s.generation.commitCached(p.commit);
-		if (explanation === undefined) ctx.ui.notify(p.commit === 0 ? "No cached branch explanation yet." : "No cached commit explanation yet.", "info");
-		else {
-			this.reader = new AbortController();
-			await showAnswer(ctx.ui, this.label(s, p.commit), explanation, this.reader.signal);
-		}
-		return true;
 	}
 
 	private async present(s: Session, index: number, hint: string) {
@@ -410,9 +414,9 @@ export class CodeReview {
 				// The editor keeps a short failure in its header until the next move; the
 				// reason is in Pi's status line.
 				const item = commitReady() ? "hint" : position.commit === 0 ? "branch explanation" : "commit explanation";
-				this.editorProgress(s, position, `${item} failed · move or /ide-review explain`);
+				this.editorProgress(s, position, `${item} failed · R retry`);
 				// Stays in the footer until the next move, unlike the notification.
-				const failed = `failed: ${reason.replace(/\.$/, "")} · move or /ide-review explain to retry`;
+				const failed = `failed: ${reason.replace(/\.$/, "")} · R or /ide-review explain to retry`;
 				if (p.overview) showPosition(s.ctx.ui, this.label(s, p.commit), s.generation.commitCached(p.commit), failed);
 				else showPosition(s.ctx.ui, this.hunkLabel(s, p.index), undefined, failed);
 				s.ctx.ui.notify(`Review navigation remains available. ${reason}`, "warning");

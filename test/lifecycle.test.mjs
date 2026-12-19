@@ -109,19 +109,19 @@ test("Neovim guards revision and owner, reports visibility without new visits an
 	assert.equal((await start("a", 0)).state.revision, 1);
 	assert.equal((await call(other, "navigateWalkthrough", { action: "status" })).state, undefined);
 	await assert.rejects(call(other, "navigateWalkthrough", { action: "end", id: "a", expectedRevision: 1 }), /No active/);
-	await runLua("vim.cmd.PiWalkNext()");
+	await runLua("vim.cmd('PiWalk next')");
 	const stale = await move("next", 1);
 	assert.equal(stale.marker, "WALKTHROUGH_STALE");
 	assert.equal(stale.state.index, 2);
 	assert.equal((await start("b", 1)).marker, "WALKTHROUGH_STALE");
-	await runLua("vim.cmd.PiWalkDismiss()");
+	await runLua("vim.cmd('PiWalk peek')");
 	assert.equal((await status()).peekVisible, false);
 	assert.equal((await move("dismiss", 3)).state.revision, 3);
 	assert.equal((await move("peek", 3)).state.revision, 4);
 	assert.equal((await move("peek", 4)).state.revision, 4);
 	await runLua("vim.api.nvim_win_close(0, true)");
 	assert.equal((await status()).peekVisible, false);
-	await runLua("vim.cmd.PiWalkPeek()");
+	await runLua("vim.cmd('PiWalk peek')");
 	assert.equal((await status()).revision, 6);
 	await call(owner, "revealFile", { path, line: 1 });
 	assert.equal((await status()).index, 2);
@@ -143,7 +143,8 @@ test("Neovim guards revision and owner, reports visibility without new visits an
 	assert.equal(await remote("tostring(pcall(require('pi-ide.navigation').peek))"), "false");
 });
 
-for (const driver of ["editor", "command", "model"]) {
+// Pi no longer has walkthrough navigation commands (/ide-walk is explain and end).
+for (const driver of ["editor", "model"]) {
 	test(`${driver} drives every active tour transition and Pi mirrors Neovim`, options, async t => {
 		const { workspace, runLua, remote, prompt, requests, command, toolResult } = await setup(t, plugin, {
 			"pi-ide": { walkthroughNotes: "editor", revealFile: "auto" },
@@ -159,7 +160,8 @@ for (const driver of ["editor", "command", "model"]) {
 			await prompt("Begin", invoke("start_walkthrough", { title: "Tour", stops }), ack);
 			assert.equal(context().index, 1);
 		};
-		const editor = { next: "Next", back: "Prev", jump: "Jump 3", dismiss: "Dismiss", peek: "Peek", end: "End" };
+		// :PiWalk peek toggles, so it serves both dismiss (when open) and peek.
+		const editor = { next: "next", back: "prev", jump: "jump 3", dismiss: "peek", peek: "peek", end: "end" };
 		async function check(action, index, visible) {
 			const count = requests.length;
 			if (driver === "model") {
@@ -167,8 +169,7 @@ for (const driver of ["editor", "command", "model"]) {
 				const result = toolResult(await prompt(action, move, ack));
 				assert.equal(result.isError, false, JSON.stringify(result));
 			} else {
-				if (driver === "command") await command("/ide-walk " + (action === "jump" ? "jump 3" : action === "back" ? "prev" : action));
-				else await runLua(`vim.cmd('PiWalk${editor[action]}')`);
+				await runLua(`vim.cmd('PiWalk ${editor[action]}')`);
 				assert.equal(requests.length, count);
 				await prompt("Inspect current position", ack);
 			}
@@ -208,10 +209,10 @@ test("two workers continue through hide and reopen, but end cancels both and rem
 	(await takeDialog("confirm"))(true);
 	await first;
 	await t.waitFor(() => assert.equal(requests.length, 3));
-	await runLua("vim.cmd.PiWalkDismiss()");
+	await runLua("vim.cmd('PiWalk peek')");
 	locks[0].resolve();
 	await t.waitFor(() => assert.equal(requests.length, 4));
-	await command("/ide-walk peek");
+	await runLua("vim.cmd('PiWalk peek')");
 	assert.deepEqual(closed, []);
 	await command("/ide-walk end");
 	await t.waitFor(() => assert.equal(closed.length, 2));
@@ -226,10 +227,10 @@ test("a delayed model next cannot advance again after a local jump during infere
 	await writeFile(join(workspace, "tour.c"), "1\n2\n3\n");
 	await prompt("Start", invoke("start_walkthrough", { title: "Tour", stops }), ack);
 	const turn = await prompt("Next", { ...invoke("navigate_walkthrough", { action: "next" }), before: async () => {
-		await runLua("vim.cmd.PiWalkNext()");
+		await runLua("vim.cmd('PiWalk next')");
 		await wait(80);
 	} }, ack);
 	assert.match(JSON.stringify(toolResult(turn)), /changed since the request/);
 	assert.equal(await remote("vim.api.nvim_win_get_cursor(0)[1]"), "2");
-	await runLua("vim.cmd.PiWalkEnd()");
+	await runLua("vim.cmd('PiWalk end')");
 });

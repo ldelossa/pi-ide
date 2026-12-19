@@ -3,7 +3,7 @@ import { relative, resolve } from "node:path";
 import { SettingsManager, type AgentEndEvent, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext, type MessageStartEvent } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import type { IdeClient, McpResult } from "./client.ts";
-import { showAnswer, showPosition } from "./walkthrough-panel.ts";
+import { showPosition } from "./walkthrough-panel.ts";
 import { WalkthroughPrefetch } from "./walkthrough-prefetch.ts";
 
 export const pathField = { type: "string", minLength: 1, description: "Absolute path or path relative to Pi's working directory" };
@@ -114,7 +114,6 @@ export class Walkthrough {
 	private prefetch?: WalkthroughPrefetch;
 	private explaining?: Explanation;
 	private panel?: ExtensionUIContext;
-	private reader?: AbortController;
 	private waiting?: { stop: ActiveStop; explicit: boolean };
 	private settleTimer?: ReturnType<typeof setTimeout>;
 	private approval?: { id: string; paths: Set<string> };
@@ -236,7 +235,7 @@ export class Walkthrough {
 				if (this.active?.id !== id) return;
 				this.stopPrefetch();
 				if (quotaExceeded(error)) this.pauseForQuota(ctx);
-				else ctx.ui.notify("Walkthrough prefetch stopped. Cached answers remain available. Use :PiWalkExplain to request an explanation.", "warning");
+				else ctx.ui.notify("Walkthrough prefetch stopped. Cached answers remain available. Press R in the peek, or /ide-walk explain, to request an explanation.", "warning");
 			},
 			// Only an exhausted quota stops the queue; other failures skip that stop.
 			fatal: quotaExceeded,
@@ -292,9 +291,9 @@ export class Walkthrough {
 		const reason = this.failures.get(index);
 		if (!active || active.index !== index || !reason) return;
 		this.stopTicker(false);
-		const failed = `failed: ${reason.replace(/\.$/, "")} · move or :PiWalkExplain to retry`;
+		const failed = `failed: ${reason.replace(/\.$/, "")} · R or /ide-walk explain to retry`;
 		if (this.panel) showPosition(this.panel, active, undefined, failed);
-		this.editorProgress(active, "explanation failed · move or :PiWalkExplain");
+		this.editorProgress(active, "explanation failed · R retry");
 	}
 
 	pausePrefetch(): void {
@@ -329,26 +328,15 @@ export class Walkthrough {
 	}
 
 	private clearPanel(): void {
-		this.reader?.abort();
-		this.reader = undefined;
 		if (this.panel) showPosition(this.panel);
 		this.panel = undefined;
 	}
 
-	async showCached(ctx: ExtensionContext): Promise<void> {
+	// /ide-walk explain: the same as the editor's explain for the current stop.
+	explainCurrent(ctx: ExtensionContext): void {
 		const stop = this.active;
-		const answer = stop && this.answers.get(stop.index);
-		if (!stop || !answer) {
-			ctx.ui.notify("No completed explanation for this stop yet.", "info");
-			return;
-		}
-		this.reader?.abort();
-		const reader = this.reader = new AbortController();
-		try {
-			await showAnswer(ctx.ui, stop, answer, reader.signal);
-		} finally {
-			if (this.reader === reader) this.reader = undefined;
-		}
+		if (!stop) { ctx.ui.notify("No active walkthrough.", "info"); return; }
+		this.explain({ id: stop.id, index: stop.index }, ctx);
 	}
 
 	onUserInput(): void {
@@ -532,7 +520,6 @@ export class Walkthrough {
 			this.changed();
 			return;
 		}
-		this.reader?.abort();
 		if (this.active?.id !== value.id) {
 			this.stopPrefetch();
 			this.answers.clear();

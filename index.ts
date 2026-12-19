@@ -263,6 +263,9 @@ async function connectToLockfile(lockfile: Lockfile, ctx: ExtensionContext): Pro
 			if (client === next) walkthrough?.onNotification(params, ctx);
 		} else if (method === "walkthrough_explain") {
 			if (client === next) walkthrough?.explain(params, ctx);
+		} else if (method === "code_review_explain") {
+			// The editor's explain key (R / Alt-r): regenerate, retry or resume.
+			if (client === next) codeReview?.regenerate(ctx);
 		} else if (method === "code_review_explanation") {
 			// The editor's explanation key: expand or collapse the latest card.
 			if (client === next && !toggleLatestCard(ctx.ui)) ctx.ui.notify("No longer explanation to show yet.", "info");
@@ -392,26 +395,29 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
+	// Moving through a walkthrough happens in the editor (:PiWalk); Pi keeps
+	// only what is useful from here.
 	pi.registerCommand("ide-walk", {
-		description: "Control the active walkthrough: next, prev, jump N, dismiss, peek, status or end.",
+		description: "Walkthrough: explain (regenerate the current stop's explanation) or end.",
+		getArgumentCompletions: (prefix: string) => {
+			if (/\s/.test(prefix)) return null;
+			const items = [
+				{ value: "explain", label: "explain", description: "Regenerate the current stop's explanation" },
+				{ value: "end", label: "end", description: "End the walkthrough" },
+			].filter(item => item.value.startsWith(prefix));
+			return items.length ? items : null;
+		},
 		async handler(args, ctx) {
-			const [action, index, ...extra] = args.trim().split(/\s+/);
+			const action = args.trim();
 			try {
 				if (!client?.isConnected() || !walkthrough) throw new Error("No editor is connected.");
-				if (extra.length || (index && !/^\d+$/.test(index))) throw new Error("Usage: /ide-walk jump N");
-				const result = await walkthrough.navigate(client, ctx, action === "prev" ? "back" : action || "status",
-					index === undefined ? undefined : Number(index), true);
+				if (action === "explain") return walkthrough.explainCurrent(ctx);
+				if (action !== "end") throw new Error("Usage: /ide-walk explain | end");
+				const result = await walkthrough.navigate(client, ctx, "end", undefined, true);
 				ctx.ui.notify(result.content[0].text, "info");
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
 			}
-		},
-	});
-
-	pi.registerCommand("ide-answer", {
-		description: "Read the complete cached walkthrough explanation without a model request.",
-		async handler(_args, ctx) {
-			if (!await codeReview?.readAnswer(ctx)) await walkthrough?.showCached(ctx);
 		},
 	});
 

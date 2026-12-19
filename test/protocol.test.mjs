@@ -97,7 +97,7 @@ test("reference Neovim advertises the contract and exchanges conforming results 
 	assert.equal((await call("readEditorBuffer", { path })).text, source);
 	await call("startWalkthrough", { id: "tour", title: "Example", show_notes: false, stops: [{ path, line: 1, note: "First" }] });
 	assert.deepEqual(await call("navigateWalkthrough", { action: "next" }), ["WALKTHROUGH_BOUNDARY"]);
-	await runLua("vim.cmd.PiWalkExplain()");
+	await runLua("vim.cmd('PiWalk explain')");
 	await call("navigateWalkthrough", { action: "end" });
 	assert.deepEqual(events.filter(e => e.method === "walkthrough_explain").map(e => e.params), [{ id: "tour", index: 1 }]);
 	const fixture = fileURLToPath(new URL("./lsp-fixture.mjs", import.meta.url));

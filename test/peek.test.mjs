@@ -164,7 +164,7 @@ test("source exploration leaves the peek anchored until its line scrolls offscre
 	await feed("G");
 	await settled(s => !s.open);
 	assert.equal(await remote("vim.fn.line('.')"), "150");
-	await runLua("vim.cmd.PiWalkPeek()");
+	await runLua("vim.cmd('PiWalk peek')");
 	inline(await settled(s => s.open && s.line === 15), 15);
 });
 
@@ -190,7 +190,7 @@ test("config drives both footer and maps, highlights are buffer-local and cleare
 	assert.deepEqual(await marks(), []);
 	await feed("z");
 	await settled(s => !s.open);
-	await runLua("vim.cmd.PiWalkPeek()");
+	await runLua("vim.cmd('PiWalk peek')");
 	await feed("X");
 	await settled(s => !s.open);
 	assert.equal(await remote("tostring(pcall(nav.peek))"), "false");
@@ -266,7 +266,7 @@ test("Ctrl-o in the peek and Alt-o anywhere during a tour ask Pi to expand its l
 	await runLua(`for _,w in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_config(w).relative~='' and vim.wo[w].winbar:find('Stop',1,true) then vim.api.nvim_set_current_win(w) end end
 		vim.api.nvim_feedkeys(vim.keycode('<C-o>'),'mx',false)
 		vim.api.nvim_set_current_win(parent);vim.api.nvim_feedkeys(vim.keycode('<M-o>'),'mx',false)
-		vim.cmd('PiWalkMore')`);
+		vim.cmd('PiWalk more')`);
 	assert.deepEqual(JSON.parse(await remote("vim.json.encode(sent)")).filter(m => m.startsWith("code_review_explanation")), ["code_review_explanation:MORE", "code_review_explanation:MORE", "code_review_explanation:MORE"]);
 	assert.match(await remote(`(function() for _,w in ipairs(vim.api.nvim_list_wins()) do local c=vim.api.nvim_win_get_config(w);if c.relative~='' and vim.wo[w].winbar:find('Stop',1,true) then local t={};for _,x in ipairs(c.footer or {}) do t[#t+1]=x[1] end;return table.concat(t) end end;return '' end)()`), /C-o More in Pi/);
 	await runLua("nav.move('end')");
