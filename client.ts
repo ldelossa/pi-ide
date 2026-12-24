@@ -28,6 +28,7 @@ export class IdeRequestError extends Error {
 
 const AUTH_HEADER = "x-pi-ide-authorization";
 const PROTOCOL_VERSION = "2024-11-05";
+const PROBE_TIMEOUT_MS = 250;
 
 export function getLockDir(): string {
 	return process.env.PI_IDE_LOCK_DIR ?? join(homedir(), ".pi", "ide");
@@ -176,7 +177,7 @@ export class IdeClient {
 			// not as a way to cancel an editor mutation already sent over the wire.
 			const abort = () => this.pending.get(id)?.reject(signal!.reason);
 			const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
-				this.pending.get(id)?.reject(new Error(`IDE request timed out: ${method}`));
+				void this.explainTimeout(method).then((error) => this.pending.get(id)?.reject(error));
 			}, timeoutMs);
 			const cleanup = () => {
 				this.pending.delete(id);
@@ -193,6 +194,26 @@ export class IdeClient {
 				this.pending.get(id)?.reject(err);
 			});
 		});
+	}
+
+	// Neovim answers pings from its event loop even while a half-typed command
+	// (such as `r`) or a prompt holds up every request. A pong without a reply to
+	// a trivial request means the user has to act, not that the tool was slow.
+	private async explainTimeout(method: string): Promise<Error> {
+		const message = `IDE request timed out: ${method}`;
+		const ws = this.ws;
+		if (ws?.readyState !== WebSocket.OPEN) return new Error(message);
+		let ponged = false;
+		const onPong = () => { ponged = true; };
+		ws.once("pong", onPong);
+		ws.ping();
+		// Use a signal, not timeoutMs, so that a failed probe is not probed again.
+		const replied = await this.request("tools/list", undefined, undefined, AbortSignal.timeout(PROBE_TIMEOUT_MS))
+			.then(() => true, () => false);
+		ws.off("pong", onPong);
+		if (replied || !ponged) return new Error(message);
+		return new Error(`${message}. ${this.lockfile.ideName} is connected but not handling requests, usually because it is waiting for a key. `
+			+ `Ask the user to press Esc in ${this.lockfile.ideName} before trying again.`);
 	}
 
 	callTool(name: string, args: Record<string, unknown>, timeoutMs?: number, signal?: AbortSignal): Promise<McpResult> {
