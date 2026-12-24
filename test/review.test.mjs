@@ -197,6 +197,25 @@ test("live draft conflicts ask for consent and late revisions cannot revive a fi
 	assert.equal(await readFile(path, "utf8"), "my accepted text");
 });
 
+test("a successful save retires stale writes, not the rest of the user turn", { skip: !plugin, timeout: 30000 }, async (t) => {
+	const { workspace, remote, runLua, prompt, notification, write, edit } = await setup(t, plugin);
+	const path = join(workspace, "same-turn.txt");
+	const records = await prompt("Make two separately reviewed changes",
+		write("same-turn.txt", "initial draft"),
+		{ ...write("same-turn.txt", "stale replacement"), before: async () => {
+			await runLua("vim.api.nvim_buf_set_lines(0, 0, 1, false, {'user version'}); vim.cmd('write')");
+			await notification(`Saved IDE review: ${path}`);
+		} },
+		{ ...edit("same-turn.txt", "user version", "user version plus follow-up"), sees: "approved and saved" },
+		ack);
+	const results = records.filter(r => r.type === "tool_execution_end");
+	assert.deepEqual(results.map(r => r.isError), [false, true, false]);
+	assert.match(JSON.stringify(results[1].result), /revision is stale/);
+	assert.equal(await readFile(path, "utf8"), "user version");
+	assert.equal(await remote(draftLine), "user version plus follow-up");
+	assert.equal(await remote(tabs), "2");
+});
+
 test("updated Neovim still serves the blocking openDiff protocol", { skip: !plugin, timeout: 15000 }, async (t) => {
 	const { workspace, lockDir, remote, runLua } = await setup(t, plugin);
 	const ide = await connectIde(t, lockDir);

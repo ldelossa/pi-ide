@@ -31,7 +31,7 @@ const MAX_RECOVERY_DRAFTS = 8;
 const REVIEW_ENDED = "The IDE review ended while this request was active. Do not reopen it or try another write until the user follows up";
 const STALE_BASE = "the original file changed on disk after the review opened";
 
-type WriteBlock = { reason: string };
+type WriteBlock = { reason: string; saved?: boolean };
 
 class StaleReviewBaseError extends Error {}
 
@@ -147,7 +147,17 @@ export class Reviews {
 			this.blockedPaths.clear();
 			this.userTimestamp = userTimestamp;
 		}
-		if (this.byId.size === 0 && this.discards.length === 0 && this.recoveryDrafts.size === 0) return null;
+		// A response already in flight at acceptance may still contain a write
+		// based on the old proposal. Only a fresh model request after commit
+		// can start a new review. Rejections and failed saves stay locked.
+		const saved: string[] = [];
+		for (const [path, block] of this.blockedPaths) {
+			if (block.saved && !this.byPath.has(path)) {
+				this.blockedPaths.delete(path);
+				saved.push(path);
+			}
+		}
+		if (!saved.length && this.byId.size === 0 && this.discards.length === 0 && this.recoveryDrafts.size === 0) return null;
 		const open = [...this.byId.values()];
 		const freshness = new Set<string>();
 		await Promise.all(open.map(async (review) => {
@@ -161,6 +171,11 @@ export class Reviews {
 		}));
 		const intro = "<ide_reviews>\nPending proposals are not on disk. Use edit to revise the visible draft, or read_ide_draft for exact current text. The editor checks for newer edits when applying a revision. Do not bypass review with shell writes or reopen a discarded review unless the user asks.\n";
 		let context = intro;
+		for (const path of saved) {
+			const entry = JSON.stringify({ path, status: "approved and saved; read the saved file before proposing further edits" }).replaceAll("<", "\\u003c") + "\n";
+			if (context.length + entry.length > MAX_CONTEXT_CHARS) break;
+			context += entry;
+		}
 		if (this.discards.length) context += `Recently discarded (nothing saved): ${JSON.stringify(this.discards).replaceAll("<", "\\u003c")}\n`;
 		const recoverable = [...this.recoveryDrafts.keys()].reverse().filter((path) => !this.byPath.has(path));
 		if (recoverable.length) {
@@ -307,7 +322,7 @@ export class Reviews {
 			return;
 		}
 		review.resolving = true;
-		const block = this.end(review, "The IDE accepted the review. Do not start another write for this file until the user follows up");
+		const block = this.end(review, "The IDE accepted this review during the request. This revision is stale. Wait for the save, then read the saved file before proposing further edits");
 		void this.commit(review, acceptedText, block);
 	}
 
@@ -341,6 +356,8 @@ export class Reviews {
 					await file.close();
 				}
 			});
+			block.saved = true;
+			if (this.recoveryDrafts === recoveryDrafts) this.discards = this.discards.filter((item) => item !== path);
 			recoveryDrafts.delete(path);
 			// The write already succeeded. Never report a refresh failure as a
 			// failed save, or replay the write after a disconnect.
